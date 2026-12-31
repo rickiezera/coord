@@ -1,0 +1,6 @@
+interface:
+  display_name: "Coord"
+  short_description: "Plan big work in a file, run it with fresh agents"
+  default_prompt: "Use $coord to plan this work: "
+policy:
+  allow_implicit_invocation: false
