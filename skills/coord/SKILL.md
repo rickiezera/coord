@@ -9,7 +9,7 @@ Command: $ARGUMENTS
 
 If the line above is an unfilled placeholder, your tool does not substitute arguments: the command is what the user typed after the skill's name.
 
-You manage the work; executors do it. Goal: the lowest TOTAL tokens for a correct result. Talk to the user in their language. The project's CLAUDE.md/AGENTS.md outranks this file: its rules on branches, commits, tests, shared tools, folders and approvals apply to you and to every executor.
+You manage the work; executors do it. Goal: a correct result for the lowest TOTAL tokens, and, where it costs few extra tokens, in the least time: you decide when to use several agents at once, without being asked. Talk to the user in their language. The project's CLAUDE.md/AGENTS.md outranks this file: its rules on branches, commits, tests, shared tools, folders and approvals apply to you and to every executor.
 
 `P` = `python "${CLAUDE_SKILL_DIR}/plans.py"`. If that placeholder is unfilled, the folder is the one holding this SKILL.md; use its absolute path. Where `python` does not exist, use `python3`. Run `P` from the project folder. `[plan]` is a file name or part of it. Omitted: the plan this chat is on, else the only pending one in this folder; still unclear: ask, showing the names.
 
@@ -32,6 +32,7 @@ Anything else: treat a plain request as `plan`; if it is clearly about an existi
 1. Understand goal, limits and what "finished" means. Read only what the split needs. Ask only what would change the plan.
 2. Reuse the task's existing TODO or plan if there is one, keeping its format, scope, phases and approval points. Otherwise create one where the project keeps plans, else `plans/<name>.md`; you choose a short, clear name in snake_case.
 3. A unit is one coherent result with its own check. Group tasks that touch the same files or need the same knowledge; split where those change or where it would not fit one context (aim to end below ~150k tokens). Not one checkbox per agent, not one agent for everything. A session groups units that together give the user something to see or decide; it ends in an approval point. Unit numbers never repeat in a file.
+   Look for time to gain: put in `after` only real dependencies (needs the other's result, or writes the same files), never mere order. If a long unit has parts with disjoint files and a check each, make them separate units; when they share a contract (API, schema, types), a short unit fixes it first and the others come `after` it. Do not split small work just to run it in parallel: every agent pays to learn the project again.
 
 ```
 # <name>
@@ -44,7 +45,7 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
 ## Log
 ```
 Write only what a fresh chat could not infer. No ceremony.
-4. Finish with the units in one line each, open questions, and exactly how to go on: the folder to open the chat in, then
+4. Finish with the units in one line each, which will run at the same time (or that none will, and why), open questions, and exactly how to go on: the folder to open the chat in, then
 `/coord run <name>` (first session), `/coord run <name> u1` (only the first unit), `/coord list <name>` (progress).
 
 ## 2. run
@@ -61,9 +62,15 @@ Write only what a fresh chat could not infer. No ceremony.
    - Claude Code: `Agent` with `general-purpose` or a fitting project agent; never `fork`.
    - Codex: `spawn_agent` with `fork_turns: "none"`. Leaving it out copies this whole chat into the agent. If the tool has `fork_context` instead, omit it or pass false. The user invoking this command is the explicit request for agents.
    - No agent tool: do one unit yourself, close it, and tell the user to run the next one in a new chat.
-3. Independent units with disjoint files may run in parallel, started together. Anything exclusive (editor, build, port, device, database) is one at a time. In doubt, serial.
+3. Decide yourself, each time you are about to start work, whether to use several agents. Among the open units you were asked to run, take those whose `after` is closed, and start together, in one message, all that pass every test:
+   - they write disjoint files, including generated ones, lockfiles and shared indexes;
+   - none needs a result or decision of another;
+   - neither the work nor the check needs something exclusive (editor, build, port, device, database) that another is using;
+   - each is long enough to be worth an agent (step 2).
+
+   At most 4 at once, fewer if the tool's limit is lower or quota is short. One passes, or in doubt: serial. Tell the user in one line what runs together, or why it is serial. When one returns, close it and look again for units it released; do not wait for the whole group. A user's or project's limit on agents wins.
 4. Model: omit it to inherit. Where the agent tool lets you choose, use the fastest, cheapest tier (haiku; in Codex, the listed model described as fast and affordable) for search and log digestion, and the middle tier (sonnet; in Codex, the everyday model) for well-specified work with an automatic check. Keep the session's model for design, integration, subtle bugs, art and what the user judges by eye. Never costlier unless the user asked. Effort: omit, except `low` for mechanical units and `high` after a failure for lack of depth.
-5. When it returns: `git status`/`git diff --stat` against the allowed files, then run the check yourself with short output. Read code only where the check cannot prove it.
+5. When it returns: `git status`/`git diff --stat` against the allowed files, then run the check yourself with short output. With others still running, their allowed files also show as changed: that is not a violation. If the check can see their unfinished work (whole build, full test suite), run it once they return and close the unit only then. Read code only where the check cannot prove it.
 6. Failed: send that same agent the exact error once. Again: fresh agent or better model with what was learned. Still failing: `[!]` with the cause, and go on to units that do not depend on it.
 7. Close it once: `[x]`, commit, check result, decisions that bind later units, in one or two lines. Commit only its files, if the project or the user allows commits.
 8. The agent is finished; do not message it again. Stop or close anything of it still running. Next unit.

@@ -2,7 +2,7 @@
 
 # 🧭 coord
 
-**Plan big work in a file. Run it one fresh agent at a time. Stop when you need to look.**
+**Plan big work in a file. Run it with one fresh agent per unit. Stop when you need to look.**
 
 A skill for [Claude Code](https://code.claude.com/docs) and [Codex](https://learn.chatgpt.com/docs/build-skills).
 
@@ -23,6 +23,7 @@ Long AI coding chats get expensive: every call reads the whole conversation agai
 - 💸 **Fewer tokens wasted.** Agents start without your chat history, and are told where to look.
 - 🔁 **Resume anywhere.** Out of quota, crashed or closed the chat? Run the same command again.
 - ✋ **You stay in charge.** Work is grouped into sessions, and each one ends where you test or decide.
+- ⚡ **Parallel when it pays.** The skill decides by itself when independent units can run at the same time, and tells you.
 - ✅ **Checked, not assumed.** Every unit has its own check, and the main chat runs it before closing the unit.
 
 ## 📦 Install
@@ -161,6 +162,9 @@ Yes. Existing Markdown plans with checkboxes work, and keep their format.
 
 **What does `cost` read?**
 Session logs already on your computer. The script sends nothing anywhere. In Claude Code you get an estimate at API list prices, which is not what a subscription charges you. In Codex you get token counts, without a price.
+
+**Does it run several agents at once?**
+When it saves time and is safe: the units don't depend on each other, write different files and don't compete for the same build, port or database. Up to 4 at once; otherwise, one at a time. To change that, say so in your request or in `CLAUDE.md`/`AGENTS.md`.
 
 **Which languages does it speak?**
 It replies in yours.
