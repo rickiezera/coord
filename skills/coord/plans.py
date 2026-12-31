@@ -3,6 +3,7 @@
   python plans.py help                    the commands of /coord
   python plans.py list                    plans with open work in the repo and its worktrees
   python plans.py list <plan>             that plan, item by item
+  python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
   python plans.py cost [session-id]       list-price cost of a session and its agents (default: this session; Codex: tokens)
   python plans.py cost --days 7 [--project text]   sessions that used /coord against those that did not (Claude Code only)
@@ -79,9 +80,13 @@ def scan(folder, everything=False):
     return sorted(rows, key=lambda r: -r[0][0])
 
 
+def match(rows, want):
+    key = lambda x: re.sub(r'[^a-z0-9]+', '_', x.lower().replace('\\', '/').removesuffix('.md')).strip('_'); q = key(want)
+    return [r for r in rows if key(r[1]) == q or key(pathlib.Path(r[1]).stem) == q] or [r for r in rows if q in key(pathlib.Path(r[1]).stem)]
+
+
 def show(folder, want):
-    key = lambda x: re.sub(r'[^a-z0-9]+', '_', x.lower().replace('\\', '/').removesuffix('.md')).strip('_'); q = key(want); rows = scan(folder, True)
-    hit = [r for r in rows if key(r[1]) == q or key(pathlib.Path(r[1]).stem) == q] or [r for r in rows if q in key(pathlib.Path(r[1]).stem)]
+    rows = scan(folder, True); hit = match(rows, want)
     if len(hit) != 1: print(f'{len(hit) or "no"} plans match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12])); return
     (when, t, c, b, nx), n, k = hit[0]; print(f'{t}/{n}\n{c["x"]} done, {c["~"]} started, {c["!"]} blocked, {c[" "]} open'); head = None; shown = 0
     for l in (pathlib.Path(t) / n).read_text(encoding='utf-8-sig', errors='replace').splitlines():
@@ -103,6 +108,77 @@ def pending(folder):
         if nx and not c[' ']: print(f'   next: {nx[1].strip()[:150]}')
     if not rows: print('no plan with open work found')
     elif len(rows) > 15: print(f'... {len(rows) - 15} older plans not shown')
+
+
+def field(text, name):
+    """The value of `| name: ...` in a unit line; None when the unit does not declare it."""
+    m = re.search(r'\|\s*' + name + r'\s*:([^|]*)', text, re.I)
+    return None if not m else [x for x in (re.sub(r'\([^()]*\)(?=\s|$)|`', '', p).strip() for p in re.split(r'[,;](?![^{}]*\})', m[1])) if x and x.lower() not in ('none', '-')]
+
+
+def paths(text, tree):
+    """The unit's files, relative to the tree and in lower case (Windows and macOS ignore case)."""
+    raw = field(text, 'files?')
+    if raw is None: return None
+    out = []
+    for p in raw:
+        for q in [p] if ' ' not in p or (tree / p).exists() else p.split():
+            q = q.replace('\\', '/').lower(); root = tree.as_posix().lower() + '/'
+            out.append(re.sub(r'^(\./)+', '', q[len(root):] if q.startswith(root) else q).strip('/') or '.')
+    return out
+
+
+def overlap(a, b):
+    """Same path, one inside the other, or a pattern (* ? {a,b}) that may reach the other. [x] is literal: some frameworks use it in names."""
+    inside = lambda x, y: y == '.' or x == y or x.startswith(y + '/')
+    base = lambda p: '/'.join(p.split('/')[:next(i for i, s in enumerate(p.split('/')) if re.search(r'[*?{]', s))]) or '.'
+    wild = [bool(re.search(r'[*?{]', p)) for p in (a, b)]
+    if not any(wild): return inside(a, b) or inside(b, a)
+    if all(wild): return inside(base(a), base(b)) or inside(base(b), base(a))
+    glob_, p = (a, b) if wild[0] else (b, a)
+    turn = {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]', '{': '(?:', '}': ')', ',': '|'}
+    rx = ''.join(turn.get(t) or re.escape(t) for t in re.findall(r'\*\*/|\*\*|.', glob_))
+    try: return inside(base(glob_), p) or bool(re.fullmatch(rx + '(?:/.*)?', p))
+    except re.error: return True
+
+
+def clash(folder, want, ids):
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); here = pathlib.Path(top or folder).resolve(); rows = scan(folder); hit = match(rows, want)
+    if len(hit) != 1: raise SystemExit(f'{len(hit) or "no"} plans with open work match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12]))
+    uid = lambda x: (re.match(r'\W*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
+    # the earlier mark goes first; every chat sorts by the same key, so two of them never both think they are first
+    order = lambda n, x: (' '.join((re.search(r'\d{4}-\d\d-\d\d[T ]+\d\d:\d\d(?::\d\d)?', x) or [''])[0].replace('T', ' ').split()), n, int((re.search(r'\d+', uid(x)) or ['0'])[0]))
+    (_, owner, _, b, _), n, _ = hit[0]; owner = pathlib.Path(owner).resolve()
+    if owner != here and (here / n).is_file():
+        b = [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall((here / n).read_text(encoding='utf-8-sig', errors='replace'))]
+        rows.append(((0, here.as_posix(), None, b, None), n, 1))
+    started = {}
+    for (_, t, _, items, _), name, _ in rows:
+        for m, x in items:
+            if m == '~': started.setdefault((name, uid(x) or x), (pathlib.Path(t).resolve(), name, x))
+    dirty = []; parts = iter(git(here, 'status', '--porcelain', '-z', '-uall').split('\0') if top else [])
+    for p in parts:
+        if p: dirty.append(p[3:])
+        if p[:1] in ('R', 'C'): dirty.append(next(parts))
+    norm = lambda xs: {re.sub(r'\W+', ' ', x.lower()).strip(): x for x in xs or []}
+    for i in dict.fromkeys(x.upper() for x in ids):
+        mine = next(((m, x) for m, x in b if uid(x) == i), None)
+        if not mine: raise SystemExit(f'{i} is not in {n}')
+        mark, text = mine; files = paths(text, here); found = []
+        if mark != '~': found.append('  not marked [~] yet: other chats cannot see it. Mark it, then check again')
+        if files is None: found.append('  no "files:" in this unit: cannot compare it')
+        for t, name, x in started.values():
+            if name == n and uid(x) == i: continue
+            other = paths(x, t); both = sorted({p for p in other or [] for q in files or [] if overlap(p, q)})
+            u1, u2 = norm(field(text, 'uses')), norm(field(x, 'uses')); shared = [u1[k] for k in u1 if k in u2]
+            who = f'{name} {" ".join(x.split(" | ")[0].split())[:110]}'; turn = 'your mark is first' if mark == '~' and order(n, text) < order(name, x) else 'their mark is first'
+            if shared: found.append(f'  BUSY uses {", ".join(shared)}: {who}  [{turn}]')
+            if both and t == here: found.append(f'  BUSY files {", ".join(both[:6])}: {who}  [{turn}]')
+            elif both: found.append(f'  MERGE files {", ".join(both[:6])}: {who}  [other worktree: {t.as_posix()}]')
+            if other is None and t == here: found.append(f'  UNKNOWN started without "files:": {who}')
+        changed = [p for p in dirty if p != n and any(overlap(p.lower(), q) for q in files or [])]
+        if changed: found.append(f'  CHANGED not committed: {", ".join(changed[:8])}' + (f' and {len(changed) - 8} more' if len(changed) > 8 else ''))
+        print(f'{i}: ' + ('look' if found else 'clear')); print(*found, sep='\n', end='\n' if found else '')
 
 
 ERR = re.compile(r'\b(error|erro|fail(ed|ure|ures)?|falhou|falha|exception|traceback|fatal|assert\w*|panic|warning)\b', re.I)
@@ -205,7 +281,11 @@ def cost(a):
 
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument('cmd', choices=['help', 'list', 'run', 'cost']); p.add_argument('what', nargs='?'); p.add_argument('--days', type=float); p.add_argument('--project', default=''); p.add_argument('--tail', type=int, default=5)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument('cmd', choices=['help', 'list', 'clash', 'run', 'cost']); p.add_argument('what', nargs='?'); p.add_argument('units', nargs='*'); p.add_argument('--days', type=float); p.add_argument('--project', default=''); p.add_argument('--tail', type=int, default=5)
     a = p.parse_args()
-    if a.cmd == 'run': sys.exit(run(a.what or '', a.tail))
+    if a.cmd == 'run' and not a.units: sys.exit(run(a.what or '', a.tail))
+    if a.cmd == 'clash':
+        if not a.what or not a.units: p.error('clash needs a plan and at least one unit')
+        clash('.', a.what, a.units); sys.exit()
+    if a.units: p.error('unexpected: ' + ' '.join(a.units) + ' (put the command in quotes)')
     print(HELP) if a.cmd == 'help' else cost(a) if a.cmd == 'cost' else show('.', a.what) if a.what else pending('.')

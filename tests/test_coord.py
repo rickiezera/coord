@@ -51,6 +51,56 @@ class Plans(Base):
         self.assertIn('exit 3', o); self.assertIn('line 201: ERROR: boom 7', o); self.assertLess(len(o.splitlines()), 12)
 
 
+class Clash(Base):
+    def setUp(self):
+        super().setUp(); (self.home / 'plans').mkdir(); self.git('init', '-q')
+
+    def git(self, *a):
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *a], cwd=self.home, check=True, env=self.env, capture_output=True)
+
+    def plan(self, name, *units, folder=None):
+        d = (folder or self.home) / 'plans'; d.mkdir(exist_ok=True); (d / f'{name}.md').write_text(f'# {name}\n' + ''.join(f'- {u}\n' for u in units), encoding='utf-8')
+
+    def clash(self, *a, code=0): return self.py(PLANS, 'clash', *a, code=code)
+
+    def test_same_file_and_order(self):
+        self.plan('a', '[~] U1 (base x, 2026-01-01 10:00:00) One | files: src/pay/ | after: none')
+        self.plan('b', '[~] U1 (base x, 2026-01-01 10:00:05) Two | files: docs/x.md, `SRC\\Pay\\card.py` (new) | after: none', '[~] U2 (base x, 2026-01-01 10:00:05) Three | files: src/payments/ | after: none')
+        o = self.clash('b', 'u1', 'u2'); self.assertIn('BUSY files src/pay: plans/a.md U1', o); self.assertIn('their mark is first', o); self.assertIn('U2: clear', o)
+        self.assertIn('your mark is first', self.clash('a', 'u1'))
+
+    def test_same_second_has_one_winner(self):
+        for n in 'ab': self.plan(n, '[~] U1 (base x, 2026-01-01 10:00) One | files: x.py')
+        self.assertEqual(sorted('your mark is first' in self.clash(n, 'u1') for n in 'ab'), [False, True])
+
+    def test_finished_or_open_units_do_not_count(self):
+        self.plan('a', '[x] U1 One | files: x.py', '[ ] U2 Two | files: x.py'); self.plan('b', '[~] U1 (base x, 2026-01-01 10:00) One | files: x.py')
+        self.assertEqual(self.clash('b', 'u1').strip(), 'U1: clear')
+
+    def test_uses_unknown_and_unmarked(self):
+        self.plan('a', '[~] U1 One | files: a.py | uses: Port 3000', '[~] U2 Loose'); self.plan('b', '[ ] U1 Two | files: b.py | uses: build, port-3000')
+        o = self.clash('b', 'u1')
+        for x in ('BUSY uses port-3000', 'UNKNOWN', 'not marked [~] yet'): self.assertIn(x, o)
+
+    def test_uncommitted(self):
+        self.plan('b', '[~] U1 One | files: src/'); (self.home / 'src').mkdir(); (self.home / 'src' / 'olá mundo.py').write_text('1'); (self.home / 'other.py').write_text('1')
+        o = self.clash('b', 'u1'); self.assertIn('CHANGED not committed: src/olá mundo.py', o); self.assertNotIn('other.py', o)
+
+    def test_worktree(self):
+        (self.home / 'x.py').write_text('1'); self.git('add', 'x.py'); self.git('commit', '-qm', 'x')
+        tree = self.home.parent / 'tree'; self.git('worktree', 'add', '-q', str(tree))
+        self.plan('a', '[~] U1 One | files: x.py', folder=tree); self.plan('b', '[~] U1 Two | files: x.py')
+        o = self.clash('b', 'u1'); self.assertIn('MERGE files x.py: plans/a.md', o); self.assertNotIn('BUSY', o)
+
+    def test_wrong_names(self):
+        self.plan('b', '[ ] U1 One | files: x'); self.clash('zzz', 'u1', code=1); self.clash('b', 'u9', code=1); self.clash('b', code=2)
+
+    def test_overlap(self):
+        for a, b, hit in (('a', 'a', 1), ('a', 'ab', 0), ('a/b', 'a', 1), ('.', 'x', 1), ('src/*.py', 'src/a.py', 1), ('src/*.py', 'src/a.ts', 0), ('src/*.py', 'src', 1), ('**/x.py', 'x.py', 1),
+                          ('src/{a,b}.ts', 'src/b.ts', 1), ('src/{a,b}.ts', 'src/c.ts', 0), ('app/[id]/p.tsx', 'app/i/p.tsx', 0), ('app/[id]/p.tsx', 'app/[id]', 1), ('a/*', 'b/*', 0), ('a/*', 'a/b/*', 1)):
+            self.assertEqual(plans.overlap(a, b), bool(hit), (a, b)); self.assertEqual(plans.overlap(b, a), bool(hit), (b, a))
+
+
 class Cost(Base):
     def test_claude(self):
         d = self.home / '.claude' / 'projects' / 'p'; (d / 'abc' / 'subagents').mkdir(parents=True)

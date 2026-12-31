@@ -24,6 +24,7 @@ Long AI coding chats get expensive: every call reads the whole conversation agai
 - 🔁 **Resume anywhere.** Out of quota, crashed or closed the chat? Run the same command again.
 - ✋ **You stay in charge.** Work is grouped into sessions, and each one ends where you test or decide.
 - ⚡ **Parallel when it pays.** The skill decides by itself when independent units can run at the same time, and tells you.
+- 🚦 **Two chats, no collisions.** Before each unit, it looks for other plans in progress that touch the same files.
 - ✅ **Checked, not assumed.** Every unit has its own check, and the main chat runs it before closing the unit.
 
 ## 📦 Install
@@ -165,6 +166,9 @@ Session logs already on your computer. The script sends nothing anywhere. In Cla
 
 **Does it run several agents at once?**
 When it saves time and is safe: the units don't depend on each other, write different files and don't compete for the same build, port or database. Up to 4 at once; otherwise, one at a time. To change that, say so in your request or in `CLAUDE.md`/`AGENTS.md`.
+
+**Can I run two plans at the same time?**
+Yes, in separate chats. Before starting a unit, `coord` compares its files with the units in progress in every plan of the repository, worktrees included, and with your uncommitted changes. If something is taken, it does another unit or stops and tells you. It relies on the files listed in the plans, and it does not see other repositories or chats that don't use `coord`, except through the uncommitted changes they leave. For two big plans, a Git worktree for each is still the safest choice.
 
 **Which languages does it speak?**
 It replies in yours.

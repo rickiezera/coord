@@ -44,6 +44,7 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
 ## Decisions
 ## Log
 ```
+`files`: every path the unit may write, from the project root, separated by commas; a folder ends in `/`. Other chats are checked against it. Add `| uses: ...` when it needs something only one can use at a time (`port 3000`, `build`, `dev database`), with the same words in every plan.
 Write only what a fresh chat could not infer. No ceremony.
 4. Finish with the units in one line each, which will run at the same time (or that none will, and why), open questions, and exactly how to go on: the folder to open the chat in, then
 `/coord run <name>` (first session), `/coord run <name> u1` (only the first unit), `/coord list <name>` (progress).
@@ -57,7 +58,14 @@ Write only what a fresh chat could not infer. No ceremony.
 - `[~]` was interrupted. If you can list live chats and another one is on this plan, ask first. Then compare the unit's files with its `base` commit, run its check, and: passes -> close it; partial -> fresh agent told what exists and what is missing; unusable -> redo, discarding only changes provably this unit's. Never rebuild an old conversation: files, Git and the plan are the truth.
 
 **Each unit**
-1. Mark it: `- [~] U3 (base <commit>, <date time>) ...`.
+1. Mark it: `- [~] U3 (base <commit>, <YYYY-MM-DD HH:MM:SS>) ...`. Then, before starting its agent, run `P clash <plan> u3` (several units at once: `u3 u4`) from the folder where the work happens. Always in this order: the mark is what other chats see. `clear`: go on. Otherwise:
+   - `BUSY`, their mark first: put yours back to `[ ]` and take another unit you were asked to run that is clear. None: stop and tell the user which plan and unit holds what, since when, and the ways out: wait, use a separate worktree, or tell you that chat is dead.
+   - `BUSY`, your mark first: the other chat should give way. Check again after about 30 seconds: gone, go on; still there, it is already working: do as above.
+   - `MERGE`: go on, and tell the user the two worktrees will meet in those files when merged.
+   - `CHANGED`: expected if it comes from this unit's interrupted attempt or from closed units nobody committed. Otherwise someone else is editing: ask before touching those files.
+   - `UNKNOWN`, or no `files:`: find out what it writes from its plan; add the missing `files:` only to your own plan. Still unknown: ask.
+
+   An old `[~]` may be a dead chat or a slow one: never decide that yourself, and never change another chat's plan or files.
 2. Start ONE FRESH agent for it, without this chat's history. An agent never gets a second unit. Do it yourself only when it is a script or a handful of calls, or needs the user.
    - Claude Code: `Agent` with `general-purpose` or a fitting project agent; never `fork`.
    - Codex: `spawn_agent` with `fork_turns: "none"`. Leaving it out copies this whole chat into the agent. If the tool has `fork_context` instead, omit it or pass false. The user invoking this command is the explicit request for agents.
@@ -79,7 +87,7 @@ Write only what a fresh chat could not infer. No ceremony.
 - goal and why; done-when, with the exact check command;
 - where: files, symbols, line ranges, commits, decision numbers, and what you already know, so it does not explore again;
 - limits: files it may write, what is out of scope, rules that matter here (the project's CLAUDE.md or AGENTS.md is loaded already), work folder;
-- "Do not start other agents, commit, or edit the plan. If blocked or the scope proves wrong, stop and say so."
+- "Do not start other agents, commit, or edit the plan. If blocked, if you need a file outside the list, or if a file changes under you, stop and say so." When it needs another file: add it to `files`, run `P clash` again, then let it go on
 - output discipline (yours too): searches with a result limit, line ranges, no whole files or listings; long commands through the project's condenser, else `P run "<command>"` with the path resolved (full output in a file; returns exit code, grouped errors and the end; on Windows it runs in Git Bash when installed, else cmd);
 - reply in at most 15 lines: `status: done|partial|blocked`, files, check and result, decisions, what is missing, log paths.
 
