@@ -163,6 +163,8 @@ Goal: customers pay by card and get a receipt | Folder: ~/shop | Read first: doc
 
 Coordinating uses tokens too, so a small task may not be worth it. Measure it on your own projects with `/coord cost`.
 
+These are expectations, not results. In a [small benchmark on Codex](docs/benchmark.md), coord used several times the tokens of one plain chat per approved feature, on tasks the chat finished without growing large, and v2 was not measurably better than v1.1.0; long chats were not tested.
+
 ## 🔒 Privacy
 
 - Commands run through the script (`plans.py run`, which agents are asked to use for long commands) are kept **with their output** in a `coord` folder inside the system temp folder. coord does not delete them. Do not put secrets in commands.
