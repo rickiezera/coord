@@ -29,11 +29,11 @@ class Usage(Base):
             self.write(d / sid / 'subagents' / f'agent-{n}.jsonl', [{'type': 'attachment'}, user(brief), *rows])
             if desc: (d / sid / 'subagents' / f'agent-{n}.meta.json').write_text(json.dumps({'description': desc}))
 
-    def rollout(self, i, root, total, *texts, cwd='/w/proj', late=()):
+    def rollout(self, i, root, total, *texts, cwd='/w/proj', late=(), **meta):
         msg = lambda role, t: {'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': [{'type': 'input_text', 'text': t}]}}
         u = {'input_tokens': total, 'cached_input_tokens': total // 2, 'output_tokens': 10, 'total_tokens': total + 10}
         self.write(self.codex / 'sessions' / '2027' / f'rollout-{i}.jsonl', [
-            {'type': 'session_meta', 'payload': {'id': i, 'session_id': root, 'cwd': cwd}}, {'type': 'turn_context', 'payload': {'model': 'gpt-x'}},
+            {'type': 'session_meta', 'payload': {'id': i, 'session_id': root, 'cwd': cwd, **meta}}, {'type': 'turn_context', 'payload': {'model': 'gpt-x'}},
             msg('user', '# AGENTS.md instructions'), *(msg('user', t) for t in texts), msg('assistant', 'ok'), *(msg('user', t) for t in late),
             {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': None}},
             {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'total_token_usage': u}}}])
@@ -132,6 +132,41 @@ class Usage(Base):
         o = self.cost(CODEX_THREAD_ID='r'); self.assertTrue(o.startswith('1,830 tokens (main 1,010, agents 820); 2 agents; new input 900, cache read 900, output 30; calls 1+2; peak context main 0, agents 0; compactions 0\n'), o)
         for s in ('U2 | 2 | 1 | 510 | 250/0/250/10 | 0 | gpt-x', 'unattributed: 1 agents, 310 tokens', 'first try): 1 agents, 510 tokens'): self.assertIn(s, o)
         d = self.data('r'); self.assertEqual(d['total']['tokens'], dict(input=900, cache_write=0, cache_read=900, output=30, total=1830))
+
+    def named(self, i, name, total=100, *texts, root='x1', **meta):
+        """A Codex agent as it is logged: a task name, and a brief that cannot be read."""
+        self.rollout(i, root, total, *texts, agent_path=f'/root/{name}', thread_source='subagent', **meta)
+
+    def test_codex_unit_from_the_task_name(self):
+        self.rollout('x1', 'x1', 100)
+        self.named('a', 'u1_shop_cart_v2', 100); self.named('b', 'u1_try2_shop_cart_v2', 200); self.named('c', 'u2_fix_shop_cart_v2', 300)
+        d = self.data('x1'); self.assertEqual([(u['plan'], u['unit'], u['basis'], [(t['attempt'], t['fix']) for t in u['tries']]) for u in d['units']],
+                                              [('shop_cart_v2', 'U1', 'measured', [(1, False), (2, False)]), ('shop_cart_v2', 'U2', 'measured', [(None, True)])])
+        self.assertEqual((d['rework']['agents'], d['unattributed']['agents'], d['warnings']), (2, 0, []))
+        for plan in ('shop-cart.v2', 'Shop_Cart_V2', 'cart'):
+            d = self.data('--plan', plan); self.assertEqual([u['unit'] for u in d['units']], ['U1', 'U2'], plan)
+        self.assertIn('plan shop-cart.v2: ', self.cost('--plan', 'shop-cart.v2'))
+
+    def test_codex_plan_joins_task_names_and_readable_tags(self):
+        self.session('s1', [call('m')], a=('coord: shop-cart.v2 U1', None, call('a')))
+        self.rollout('x1', 'x1', 100); self.named('b', 'u2_shop_cart_v2')
+        d = self.data('--plan', 'shop-cart.v2'); self.assertEqual([(u['plan'], u['unit']) for u in d['units']], [('shop-cart.v2', 'U1'), ('shop-cart.v2', 'U2')])
+        self.assertEqual(d['scope']['chats'], {'claude': 1, 'codex': 1})
+
+    def test_codex_other_task_names_stay_unattributed(self):
+        self.rollout('x1', 'x1', 100)
+        for n, name in enumerate(('stats', 'alpha_u1', 'u1', 'u1-shop', 'U1_Shop', 'unit1_shop')): self.named(f'a{n}', name)
+        d = self.data('x1'); self.assertEqual((d['units'], d['unattributed']['agents']), ([], 6))
+
+    def test_codex_automatic_reviews_are_not_agents(self):
+        self.rollout('x1', 'x1', 100, thread_source='user'); self.named('a', 'u1_shop', 200)
+        self.rollout('g1', 'x1', 300, thread_source='guardian_review', source={'subagent': {'other': 'guardian'}})
+        self.rollout('g2', 'x1', 400, 'coord: other U9', thread_source='guardian_review')
+        o = self.cost('x1'); self.assertTrue(o.startswith('1,040 tokens (main 830, agents 210); 1 agents;'), o)
+        self.assertIn('warning: 2 Codex automatic approval reviews are not agents: their tokens are counted in main (coordinator)', o); self.assertNotIn('unattributed', o)
+        for a in (('x1',), ('--plan', 'shop')):
+            d = self.data(*a); self.assertEqual((d['total']['agents'], d['total']['tokens']['total'], d['coordinator']['tokens']['total']), (1, 1040, 830), a)
+            self.assertEqual([u['unit'] for u in d['units']], ['U1'], a)
 
     def test_codex_calls_peak_and_compactions(self):
         count = lambda n, size: {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': n, 'output_tokens': 0, 'total_tokens': n}, 'last_token_usage': {'input_tokens': size}}}}

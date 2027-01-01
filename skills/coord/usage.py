@@ -6,6 +6,7 @@ CODEX = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.cod
 
 FORMAT = 2  # of cost --json
 TAG = re.compile(r'coord: (\S.*?) (U\d+)(?: try (\d+))?( fix)?\s*$')
+TASK = re.compile(r'u(\d+)(?:_try(\d+))?(_fix)?_([a-z0-9_]+)')  # a Codex task name
 KNOWN = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')
 CLASSES = ('input', 'cache_write', 'cache_read', 'output')
 NAMES = ('new input', 'cache write', 'cache read', 'output')
@@ -67,10 +68,20 @@ def claude_unit(f):
     return m and dict(plan=None, unit=m[1], attempt=int(n[1]) if n else 1, fix=False, basis='estimated')
 
 
+def slug(s):
+    """A plan name as a Codex task name can carry it."""
+    return re.sub(r'[^a-z0-9]+', '_', s.lower()).strip('_')
+
+
 def codex_unit(f):
-    for j in rows(f, b'"response_item"'):
+    """The unit of a Codex agent: from its task name, since Codex encrypts the brief, or from a readable `coord:` line."""
+    for j in rows(f, b'"session_meta"', b'"response_item"'):
         p = (j or {}).get('payload')
         if not isinstance(p, dict): continue
+        if j.get('type') == 'session_meta':
+            m = TASK.fullmatch(str(p.get('agent_path') or '').rsplit('/', 1)[-1])
+            if m: return dict(plan=m[4], unit=f'U{m[1]}', attempt=int(m[2]) if m[2] else None if m[3] else 1, fix=bool(m[3]), basis='measured')
+            continue
         if p.get('type') not in ('message', 'additional_tools') or p.get('role') == 'assistant': return None  # the agent started to work
         t = p.get('role') == 'user' and tag(text_of(p.get('content')))
         if t: return t
@@ -161,12 +172,12 @@ def line(main, agents, codex=False):
 
 
 def codex_index(warn):
-    """Every Codex chat: id -> root chat, file, folder."""
+    """Every Codex thread: id -> root chat, file, folder, whether it is an automatic approval review."""
     metas = {}
     for f in sorted([*CODEX.glob('sessions/**/rollout-*.jsonl'), *CODEX.glob('archived_sessions/rollout-*.jsonl')]):
         try:
             with open(f, encoding='utf-8', errors='replace') as o: p = json.loads(o.readline()).get('payload') or {}
-            metas[p['id']] = (p.get('session_id') or p['id'], f, p.get('cwd') or '')
+            metas[p['id']] = (p.get('session_id') or p['id'], f, p.get('cwd') or '', p.get('thread_source') == 'guardian_review')
         except (OSError, ValueError, AttributeError, KeyError, TypeError): warn['Codex logs have no recognisable header, not counted'] += 1
     return metas
 
@@ -201,10 +212,11 @@ def codex_read(f, warn):
 def codex_chat(root, metas, warn):
     """(figures of the main chat, [(file, figures)] of its agents)"""
     main, subs = figures(), []
-    for i, (r, f, _) in metas.items():
+    for i, (r, f, _, review) in metas.items():
         if r != root: continue
         fig = codex_read(f, warn)
-        if i == root: main = fig
+        if i == root: add(main, fig)
+        elif review: add(main, fig); warn['Codex automatic approval reviews are not agents: their tokens are counted in main (coordinator)'] += 1
         else: fig['agents'] = 1; subs.append((f, fig))
     return main, subs
 
@@ -307,22 +319,22 @@ def asked(main):
 
 def plan_cost(a):
     """A plan over every chat. Only the start of each agent's log is read to find the chats; only those are measured."""
-    want = a.plan.lower(); warn = Count(); claude, mains = {}, set()
+    want = slug(a.plan); warn = Count(); claude, mains = {}, set()
     for d in LOGS.glob('*'):
         if not d.is_dir() or a.project.lower() not in d.name.lower(): continue
         mains |= {d / f'{s.parent.name}.jsonl' for s in d.glob('*/subagents')} | {d / f'{s}.jsonl' for s in flat(d)}
     for m in mains:
         if recent(m, a): claude[m] = {f: claude_unit(f) for f in agents_of(m)}
     metas = codex_index(warn); codex = collections.defaultdict(dict)
-    for i, (r, f, cwd) in metas.items():
-        if i != r and a.project.lower() in folder_name(cwd).lower() and recent(f, a): codex[r][f] = codex_unit(f)
-    tags = lambda us: {u['plan'] for u in us.values() if u and u['plan']}
-    names = {p for us in (*claude.values(), *codex.values()) for p in tags(us) if want in p.lower()}; exact = {p for p in names if p.lower() == want}; names = exact or names
+    for i, (r, f, cwd, review) in metas.items():
+        if i != r and not review and a.project.lower() in folder_name(cwd).lower() and recent(f, a): codex[r][f] = codex_unit(f)
+    tags = lambda us: {slug(u['plan']) for u in us.values() if u and u['plan']}
+    names = {p for us in (*claude.values(), *codex.values()) for p in tags(us) if want in p}; exact = {p for p in names if p == want}; names = exact or names
     if len(names) > 1: raise SystemExit(f"several plans match: {', '.join(sorted(names))}")
-    name = next(iter(names), a.plan); main, es, seen, chats, places = figures(), [], set(), Count(), set()
+    name = next(iter(names), want); label = a.plan if slug(a.plan) == name else name; main, es, seen, chats, places = figures(), [], set(), Count(), set()
     def take(source, session, fig, subs, units, place):
-        others = tags(units) - {name}; got = entries(source, session, subs, units); mine = [e for e in got if not e['unit'] or e['plan'] == name or not e['plan'] and not others]
-        for e in mine: e['plan'] = name if e['unit'] else None
+        others = tags(units) - {name}; got = entries(source, session, subs, units); mine = [e for e in got if not e['unit'] or slug(e['plan'] or '') == name or not e['plan'] and not others]
+        for e in mine: e['plan'] = label if e['unit'] else None
         if others: warn[f"chats also ran {', '.join(sorted(others))}: their coordinator and unattributed agents are counted whole"] += 1
         add(main, fig); es.extend(mine); chats[source] += 1; places.add(place)
     for m, us in sorted(claude.items(), key=lambda x: (x[0].stat().st_mtime if x[0].exists() else 0, str(x[0]))):  # a resumed chat repeats the messages of the older one
@@ -333,8 +345,8 @@ def plan_cost(a):
         fig, subs = codex_chat(root, metas, warn); units = {f: us.get(f) or codex_unit(f) for f, _ in subs}; take('codex', root, fig, subs, units, folder_name(metas[root][2]) if root in metas else '')
     if not chats: raise SystemExit(f'no agent of a plan matching "{a.plan}" in the logs')
     if len(places) > 1: warn['project folders have this plan name; if they are different plans, use --project'] += len(places)
-    d = report(dict(source='all', plan=name, chats=dict(chats)), main, es, warn)
-    show(d, f"plan {name}: {d['total']['tokens']['total']:,} tokens ({classes(d['total']['tokens'])}); chats: {', '.join(f'{n} {k}' for k, n in chats.items())}", a)
+    d = report(dict(source='all', plan=label, chats=dict(chats)), main, es, warn)
+    show(d, f"plan {label}: {d['total']['tokens']['total']:,} tokens ({classes(d['total']['tokens'])}); chats: {', '.join(f'{n} {k}' for k, n in chats.items())}", a)
 
 
 def compare(a):

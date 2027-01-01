@@ -1,7 +1,7 @@
 # Live integration test: Codex
 
 - **Date:** 2027-01-01
-- **Skill:** branch `coord-v2`, commit 2a2d8ae
+- **Skill:** branch `coord-v2`, commit 2a2d8ae; the fixes below were run from the working tree after 652aec3
 - **Agent:** codex-cli 0.180.0-alpha.5.1, `codex exec --json -s workspace-write`; the machine's configuration had on-request approvals with automatic review. Coordinator `gpt-6.3-astra`; executors `gpt-6.2-sol` or the inherited model.
 - **OS:** Windows 11, PowerShell shell inside Codex, Python 3.12
 - **Project:** a small throwaway Python CLI with `unittest` tests, skill copied to `.agents/skills/coord`
@@ -24,17 +24,30 @@ Tokens are totals from the Codex logs, agents included, mostly cache reads.
 
 `claim` worked inside the sandbox, with its lock file in the user's temp folder, and `run` wrote its logs there. Of 9 executors, 2 used `plans.py run`, even though the skill asks for it in every brief.
 
-## Known problems
+## Defects found and fixed
 
-1. **Two skills named `coord`.** With an older copy installed for the user and this one in the project, `$coord` loaded neither: the model searched the disk for a `SKILL.md`. Disabling the older copy for the run (`-c skills.config=[...]`) fixed it, and the runs from `plan` on used that. Keep only one copy enabled.
-2. **Python not found in the sandbox.** With a per-user Python install, `python` was not on the sandbox `PATH`. Codex spent several calls finding one (its bundled runtime), or asked to run outside the sandbox. Proposed fix, `SKILL.md`, definition of `P`: name `py -3` and Codex's bundled runtime as fallbacks. Not measured.
-3. **Codex encrypts the agent's brief in its logs**, so the `coord: <plan> U1` first line cannot be read back, and whether the coordinator wrote it could not be checked. Proposed fix: in `SKILL.md`, set the `spawn_agent` `task_name` to `u3_<plan>` (`u3_try2_<plan>`, `u3_fix_<plan>`); in `usage.py` (`codex_unit`), read the unit from the log's `agent_path`, and compare plan names with punctuation normalized to `_`. Tried live once with two first-try units. The added text puts `SKILL.md` over the size limit in `tests/test_skill.py`, so something else must be cut.
-4. **Automatic approval reviews count as agents.** `cost` reported 3 agents for a run that started 1; the other 2 were Codex review threads. Their tokens are real, the agent count is not.
+The table above is the run before the fixes. The fixes were then proved with a second small project (3 units, Codex's approvals and sandbox as before, older user copy of the skill disabled for the run only):
+
+| Scenario (command) | Result | Agents | Tokens (chat total) |
+|---|---|---|---|
+| `$coord run mini-tools all` | Pass: 3 units closed, 9 tests pass, no commit made | 3 | 878k |
+| `$coord fix mini-tools u1 <problem>` | Pass: new agent, regression tests added, no commit | 1 | 531k |
+| `cost --plan mini-tools` | Pass: U1, U2, U3 each attributed to the plan; U1 shows `1+fix` and the fix counts as rework; none unattributed | 4 | 1,409k (both chats) |
+
+1. **Codex encrypts the agent's brief**, so the `coord:` line cannot be read back. Fixed: `SKILL.md` names the `spawn_agent` `task_name` (`u3_<plan>`, `u3_try2_<plan>`, `u3_fix_<plan>`), `cost` reads it from `agent_path`, and compares plan names with punctuation normalized to `_`. A readable `coord:` line still counts. Live: `u1_mini_tools` to `u3_mini_tools` and `u1_fix_mini_tools` for the plan `mini-tools`. `try2` is covered by synthetic logs only. Agents named any other way stay unattributed.
+2. **Python not found in the sandbox.** `SKILL.md` now names the fallbacks (`python3`, `py -3`, the tool's bundled Python) and asks to settle it once per chat. Live: the coordinator used Codex's bundled Python 3.12. Calls saved were not measured.
+3. **Automatic approval reviews counted as agents.** Threads marked `guardian_review` are no longer agents; their tokens are counted with the coordinator, and `cost` says so. Checked on the logs of the first run: totals unchanged, agent counts down from 3 to 1 in one chat and from 1 to 0 in another. The second run triggered no review.
+4. **Unasked commit.** `SKILL.md` now says to commit nothing unless the user or the project's instructions ask. Live: no commit in either run.
+
+## Open
+
+- **Two skills named `coord`.** With an older copy installed for the user and this one in the project, `$coord` loaded neither: the model searched the disk for a `SKILL.md`. Disabling the older copy for the run (`-c skills.config=[...]`) fixed it. Keep only one copy enabled.
+- **`plans.py run` is rarely used** (2 of 9 executors in the first run, 0 of 4 in the second). `SKILL.md` now asks for it for any command that may print over 50 lines; every command in the second project was shorter than that, so the change is unproven. The brief is encrypted, so whether the coordinator pasted the line cannot be checked.
 
 ## Not tested
 
 - Claude Code live with this version: not run, by choice.
 - Linux and macOS: not run.
-- `add`, `fix`, `doctor`, `run all`, session selectors, `review: yes`, `partial` replies, retries.
+- `add`, `doctor`, session selectors, `review: yes`, `partial` replies, retries.
 - The interactive Codex interface and the IDE extension; only `codex exec`.
 - A lock shared between chats that see different temp folders.

@@ -53,6 +53,11 @@ class Skill(unittest.TestCase):
         tag = re.search(r'`(coord: <plan> U3)`', TEXT)[1].replace('<plan>', 'shop_checkout'); self.assertIn('` try 2`', TEXT); self.assertIn('` fix`', TEXT)
         for end in ('', ' try 2', ' fix', ' try 2 fix'): self.assertTrue(usage.tag(tag + end + '\nGoal'), end)
 
+    def test_task_names_are_what_cost_reads(self):
+        names = re.findall(r'`(u3(?:_try2|_fix)?_<plan>)`', TEXT); self.assertEqual(3, len(names), names)
+        got = [usage.TASK.fullmatch(n.replace('<plan>', 'shop_checkout')) for n in names]
+        self.assertEqual([('3', None, None, 'shop_checkout'), ('3', '2', None, 'shop_checkout'), ('3', None, '_fix', 'shop_checkout')], [m and m.groups() for m in got])
+
     def test_approval_format_is_what_ready_reads(self):
         self.assertIn('(approved YYYY-MM-DD)', TEXT); stop = '- [ ] U1 x\n**Stop: look (approved 2027-01-01)**'
         self.assertEqual('2027-01-01', parse.parse(stop).sessions[0].approved)

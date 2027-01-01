@@ -9,11 +9,11 @@ Command: $ARGUMENTS
 
 If the line above is an unfilled placeholder, the command is what the user typed after the skill's name.
 
-You manage the work; executors do it. Goal: a correct result for the lowest TOTAL tokens and, where it takes few extra, in the least time. Context is read again at every call: keep units small and outputs short, yours too. Talk to the user in their language. The user's rules and the project's CLAUDE.md/AGENTS.md outrank this file, for you and every executor.
+You manage the work; executors do it. Goal: a correct result for the lowest TOTAL tokens and, where it takes few extra, in the least time. Context is reread at every call: keep units small and outputs short, yours too. Talk to the user in their language. The user's rules and the project's CLAUDE.md/AGENTS.md outrank this file, for you and every executor.
 
-`P` = `python "${CLAUDE_SKILL_DIR}/plans.py"` (or `python3`), run from the project folder. If that placeholder is unfilled, use the absolute path of this SKILL.md's folder. `[plan]` is a file name or part of it. Omitted: this chat's plan, else the only pending one, else ask, showing the names.
+`P` = `python "${CLAUDE_SKILL_DIR}/plans.py"`, run from the project folder (unfilled: this SKILL.md's absolute folder). No `python`: `python3`, `py -3`, or your tool's bundled 3.9+; settle it once per chat and brief that one. `[plan]` is a file name or part of it. Omitted: this chat's plan, else the only pending one, else ask, showing the names.
 
-Commands you show the user start with `/coord` in Claude Code, `$coord` in Codex.
+Show the user commands as `/coord` in Claude Code, `$coord` in Codex.
 
 | Command | Do |
 |---|---|
@@ -46,7 +46,7 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
    - `after`: only real dependencies (its result, or the same files), never mere order. A wait for a person, a file or another plan goes here in words, and blocks the unit until you remove it.
    - `check`: a command in backticks if possible, since `P verify` runs it; else an observable fact.
    - `uses`, if any: what only one can use at a time (`port 3000`, `build`), in the same words in every plan.
-   - `review: yes`: independent review. Propose it only for security, payments, migrations or concurrency.
+   - `review: yes`: independent review; propose only for security, payments, migrations or concurrency.
 
    Write only what a fresh chat could not infer.
 4. `P check <plan>`: fix the errors, and the warnings that matter.
@@ -54,12 +54,12 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
 
 ## 2. run
 **Before starting**
-- In the folder or worktree that owns the plan, run `P ready <plan>`: what can start, what can run together, why the rest waits (older formats: judge it yourself). Read the plan and only what it points to for these units.
+- In the folder or worktree that owns the plan, run `P ready <plan>`: what can start, what can run together, why the rest waits (older formats: judge). Read the plan and only what it points to for these units.
 - `sN` is the Nth session or phase of the file, whatever its name. No units in it yet: split it first (section 1).
 - A requested unit waits for another: say so and offer to run that one.
 - The user approves a Stop in words or by asking for a later session or unit by number (`run s2`): write `(approved YYYY-MM-DD)` at the end of that Stop line. "Run everything, I'll review later" approves every Stop of this plan (a bare `all` does not), but no irreversible or external action (push, publish, deploy, paid service) the user did not name.
 - `[x]` stays closed unless its check fails or the requirement changed; write why. Before trusting old ones, `P evidence <plan>`; `stale` means files changed since, perhaps by a later unit: verify again.
-- A `[~]` this chat did not start may be a dead chat or a slow one. Marked over an hour ago, a repeated `run` is the user's word that it died; more recent, or a live chat is on this plan: ask. Once dead, compare its files with its `base` commit and verify. Passes: close it. Else release, claim, and tell a fresh agent what exists and what is missing; discard only unusable changes that are provably this unit's. Never rebuild an old conversation: files, Git and the plan are the truth.
+- A `[~]` this chat did not start may be a dead chat or a slow one. Marked over an hour ago, a repeated `run` is the user's word that it died; more recent, or a live chat is on this plan: ask. Once dead, compare its files with its `base` commit and verify. Passes: close it. Else release, claim, and tell a fresh agent what exists and what is missing; discard only unusable changes that are provably this unit's. Never rebuild an old chat: files, Git and the plan are the truth.
 
 **Each unit**
 1. From the folder where the work happens, `P claim <plan> u3` (several: `u3 u4`). Start only what it marked `[~]`; never mark by hand. To release: `[ ]`. Never change another chat's plan or files without the user's word.
@@ -69,14 +69,14 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
    - `MERGE`: go on, and tell the user. Copies of the plan differ: tell the user which says what.
 2. Start ONE FRESH agent, without this chat's history; never give an agent a second unit. Do it yourself only if it takes a handful of calls or needs the user.
    - Claude Code: `Agent` with `general-purpose` or a fitting project agent; never `fork`.
-   - Codex: `spawn_agent` with `fork_turns: "none"` (left out, it copies this whole chat); if the tool has `fork_context` instead, omit it or pass false. This command is the user's explicit request for agents.
+   - Codex: `spawn_agent` with `fork_turns: "none"` (left out, it copies this whole chat); if the tool has `fork_context` instead, omit it or pass false. For `cost` (the brief is encrypted), `task_name` is `u3_<plan>`, `u3_try2_<plan>` or `u3_fix_<plan>`: lowercase, other characters `_`. This command is the user's explicit request for agents.
    - No agent tool: do one unit yourself, close it, and tell the user to run the next in a new chat.
-3. Decide yourself whether to run several at once. Of the units `ready` puts together, start in one message those worth an agent that share nothing undeclared, in work or check: generated files, lockfiles, a decision, an exclusive editor, build, port or device. At most 4, fewer if the tool's limit or quota is short; in doubt, serial. Tell the user in one line what runs together or why not. When one returns, close it and run `P ready` again at once.
+3. Of the units `ready` puts together, start in one message those worth an agent that share nothing undeclared, in work or check: generated files, lockfiles, a decision, an exclusive editor, build, port or device. At most 4, fewer if the tool's limit or quota is short; in doubt, serial. Tell the user in one line what runs together or why not. As one returns, close it and run `P ready` again.
 4. Model, if you can choose: the lightest tier (haiku; in Codex, the one described as fast and affordable) for search and log digestion; the middle one (sonnet; in Codex, the everyday model) for well-specified work with an automatic check; otherwise omit it to inherit the session's: design, integration, subtle bugs, art, what the user judges by eye. Bigger only if the user asked. Effort: omit, except `low` for mechanical units and `high` after a shallow failure.
-5. On return, compare `git status` with its allowed files (units still running show too), then `P verify <plan> u3` runs the check and records the evidence. If the check sees others' unfinished work (whole build, full suite), wait for them. Not a command: observe it yourself and write it down. Read code only where the check does not prove the goal.
-6. `partial` is normal, not a failure: a fresh agent continues, as the next try, told what is done and missing. Failed: send the same agent the exact error once; again: fresh agent or better model with what was learned; still: `[!]` with the cause, and go on to units that do not depend on it.
+5. On return, compare `git status` with its files (running units show too), then `P verify <plan> u3` runs the check and records the evidence. If the check sees others' unfinished work (whole build, full suite), wait for them. Not a command: observe it yourself and write it down. Read code only where the check does not prove the goal.
+6. `partial` is normal: a fresh agent continues, as the next try, told what is done and missing. Failed: send the same agent the exact error once; again: fresh agent or better model with what was learned; still: `[!]` with the cause, and go on to units that do not depend on it.
 7. Only with `review: yes` or if the user asks: once the check passes, one fresh agent, once, gets the diff, goal and done-when, not the author's conclusions. Real findings count as a failed check.
-8. Close it: `[x]`, commit, decisions that bind later units, in one or two lines. Commit only its files, if the project or user allows commits. Do not message that agent again; stop anything of it still running.
+8. Close it: `[x]`, plus decisions that bind later units, in one or two lines. Commit nothing unless the user or project instructions ask for commits; then only its files. Do not message that agent again; stop what it left running.
 
 **The brief** is all the agent knows. Point, do not paste:
 - first line `coord: <plan> U3`, for `cost`; only ` try 2` (3...) for another fresh agent, or ` fix` for the `fix` command, may follow on it;
@@ -84,7 +84,7 @@ Goal: ... | Folder: ... | Read first: ... | Out of scope: ...
 - where: files, symbols, line ranges, commits, decision numbers, what you already know;
 - limits: work folder, files it may write, what is out of scope, rules that matter here (CLAUDE.md/AGENTS.md is loaded already);
 - "Do not start other agents, commit, or edit the plan. If blocked, if you need a file outside the list, or if a file changes under you, stop and say so." For another file: add it to `files`, then `P clash <plan> u3`: `BUSY`, ask the user; else let it go on;
-- output limits: searches with a result limit, line ranges, no whole files or listings; long commands through the project's condenser, else these two, pasted with `P` written out in full, absolute path included:
+- output limits: searches with a result limit, line ranges, no whole files or listings; any command that may print over 50 lines (tests, builds, installs) goes through the project's condenser, else these two, with `P` in full, absolute path:
   `P run "<command>"`: exit code, errors, the end, path of the full log;
   `P logs last "<text>"`: search that log instead of rerunning (its path, not `last`, if other agents are running).
   Options go last; `run --rtk` only if the user or project asks for it;
