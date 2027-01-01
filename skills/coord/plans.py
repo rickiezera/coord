@@ -1,14 +1,15 @@
-"""Support for /coord. Standard library only; writes nothing in the project.
+"""Support for /coord. Standard library only; the only command that writes in the project is claim, and only the unit's mark in the plan.
 
   python plans.py help                    the commands of /coord
   python plans.py list                    plans with open work in the repo and its worktrees
   python plans.py list <plan>             that plan, item by item
   python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
+  python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
   python plans.py cost [session-id]       list-price cost of a session and its agents (default: this session; Codex: tokens)
   python plans.py cost --days 7 [--project text]   sessions that used /coord against those that did not (Claude Code only)
 """
-import argparse, collections, glob, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time
+import argparse, collections, contextlib, functools, glob, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, types
 
 sys.stdout.reconfigure(encoding='utf-8')
 BOX = re.compile(r'(?m)^\s*(?:[-*+]|\d+[.)]|\|)?\s*(U\d+\s*)?\[([ xX~!])\]\s*(.*)$')
@@ -34,7 +35,8 @@ CODEX = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.cod
 
 
 def git(d, *a):
-    r = subprocess.run(['git', '-C', str(d), *a], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    try: r = subprocess.run(['git', '-C', str(d), *a], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    except FileNotFoundError: return ''
     return r.stdout if r.returncode == 0 else ''
 
 
@@ -56,25 +58,57 @@ Without <plan>: the one in use in this chat, or the only pending one in the fold
 [ ] to do   [~] started, not closed   [x] done   [!] blocked'''
 
 
-def scan(folder, everything=False):
+def read(p):
+    """The bytes of a plan. Windows denies access for an instant while another process replaces the file."""
+    for i in range(40):
+        try: return p.read_bytes()
+        except PermissionError:
+            if i == 39 or not p.is_file(): raise
+            time.sleep(.05)
+
+
+def read_plan(p):
+    return re.sub('\r\n?', '\n', read(p).decode('utf-8-sig', 'replace'))
+
+
+def boxes(s):
+    return [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall(s)]
+
+
+def has_work(n, s):
+    return any(m != 'x' for m, _ in boxes(s)) or bool(HOME.search(n) and NEXT.search(s))
+
+
+def plan_id(n):
+    return n.rsplit('/', 1)[-1][:-3].lower().replace('_todo', '')
+
+
+def copies(folder):
+    """Every copy of every plan, in all worktrees: (name, tree, text). The text is None when the file exists but cannot be read."""
     top = git(folder, 'rev-parse', '--show-toplevel').strip()
     trees = [l[9:] for l in git(folder, 'worktree', 'list', '--porcelain').splitlines() if l.startswith('worktree ')] if top else [folder]
-    found = collections.defaultdict(dict)
-    for t in trees:
-        t = pathlib.Path(t)
+    for t in map(pathlib.Path, trees):
         if not t.is_dir(): continue
-        names = git(t, 'ls-files', '-co', '--exclude-standard', '*.md').splitlines() if top else [p.relative_to(t).as_posix() for p in t.rglob('*.md')]
-        for n in set(names):
-            if OLD.search(n) or not (HOME.search(n) or NAME.search(n.rsplit('/', 1)[-1])): continue
-            try: s = (t / n).read_text(encoding='utf-8-sig', errors='replace')
+        names = git(t, 'ls-files', '-co', '-z', '--exclude-standard', '*.md').split('\0') if top else [p.relative_to(t).as_posix() for p in t.rglob('*.md')]
+        for n in sorted(set(names)):
+            if not n or OLD.search(n) or not (HOME.search(n) or NAME.search(n.rsplit('/', 1)[-1])): continue
+            try: yield n, t, read_plan(t / n)
+            except PermissionError:
+                if (t / n).is_file(): yield n, t, None
             except OSError: continue
-            b = [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall(s)]; c = collections.Counter(m for m, _ in b); nx = NEXT.search(s)
-            if not everything and not (c[' '] + c['~'] + c['!']) and not (HOME.search(n) and nx): continue
-            when = git(t, 'log', '-1', '--format=%ct', '--', n).strip(); dirty = git(t, 'status', '--porcelain', '--', n).strip()
-            found[n].setdefault(hashlib.md5(s.encode()).hexdigest(), []).append((int((t / n).stat().st_mtime) if dirty or not when else int(when), t.as_posix(), c, b, nx))
+
+
+def scan(folder, everything=False):
+    """One row per plan, for people to read. Conflicts are looked for in every copy: see gather()."""
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); found = collections.defaultdict(dict)
+    for n, t, s in copies(folder):
+        if s is None or not everything and not has_work(n, s): continue
+        b = boxes(s); c = collections.Counter(m for m, _ in b); nx = NEXT.search(s)
+        when = top and git(t, 'log', '-1', '--format=%ct', '--', n).strip(); dirty = top and git(t, 'status', '--porcelain', '--', n).strip()
+        found[n].setdefault(hashlib.md5(s.encode()).hexdigest(), []).append((int((t / n).stat().st_mtime) if dirty or not when else int(when), t.as_posix(), c, b, nx))
     rows = []
     for n, versions in found.items():
-        stem = n.rsplit('/', 1)[-1][:-3].lower().replace('_todo', '')
+        stem = plan_id(n)
         # owner: the worktree named after the plan, then the newest text; equal copies fall to the first tree (main folder)
         best = max((v for vs in versions.values() for v in vs[:1] + [x for x in vs[1:] if x[1].rsplit('/', 1)[-1].lower() == stem]), key=lambda v: (v[1].rsplit('/', 1)[-1].lower() == stem, v[0])); rows.append((best, n, len(versions)))
     return sorted(rows, key=lambda r: -r[0][0])
@@ -142,43 +176,173 @@ def overlap(a, b):
     except re.error: return True
 
 
-def clash(folder, want, ids):
-    top = git(folder, 'rev-parse', '--show-toplevel').strip(); here = pathlib.Path(top or folder).resolve(); rows = scan(folder); hit = match(rows, want)
+STAMP = re.compile(r'\(base\s+([^,()]*?)\s*,\s*(\d{4}-\d\d-\d\d[T ]+\d\d:\d\d(?::\d\d)?)\s*\)', re.I)
+
+
+def uid(x):
+    return (re.match(r'\W*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
+
+
+def brief(n, x):
+    return f'{n} {" ".join(x.split(" | ")[0].split())[:110]}'
+
+
+def order(n, x, t):
+    """The earlier mark goes first; every chat sorts by the same key, so two of them never both think they are first."""
+    when = (re.search(r'\d{4}-\d\d-\d\d[T ]+\d\d:\d\d(?::\d\d)?', x) or [''])[0]
+    return ' '.join(when.replace('T', ' ').split()), n, int((re.search(r'\d+', uid(x)) or ['0'])[0]), t.as_posix()
+
+
+def same_mark(n, x):
+    """What identifies a reservation: plan, unit, base and time; without a base and time, the whole line."""
+    m = STAMP.search(x); line = ' '.join(x.split())
+    return n, uid(x) or line, (m[1].lower(), ' '.join(m[2].replace('T', ' ').split())) if m else line
+
+
+def reservations(plans, here):
+    """Every [~] in every copy: (key, tree it is attributed to, its line there, the line in each copy, trees).
+
+    Git copies a committed mark into other worktrees: that is still one reservation. It belongs to the tree where the
+    mark is not committed (it was made there, Git did not bring it), then to the worktree named after the plan,
+    then to the first tree (main folder). Copies may list different files: all of them count."""
+    found = collections.defaultdict(list)
+    for n, t, b in plans:
+        for m, x in b:
+            if m == '~': found[same_mark(n, x)].append((t, x))
+    committed = functools.lru_cache(None)(lambda t, n: {same_mark(n, x) for m, x in boxes(git(t, 'show', f'HEAD:{n}').lstrip('\ufeff')) if m == '~'})
+    out = []
+    for k, same in found.items():
+        def rank(i):
+            t = same[i][0]; made = k not in committed(t, k[0])
+            return made, t.name.lower() == plan_id(k[0]), made and t == here, -i
+        t, x = same[max(range(len(same)), key=rank) if len(same) > 1 else 0]
+        out.append((k, t, x, [y for _, y in same], [u for u, _ in same]))
+    return out
+
+
+def gather(folder, want, finished=False):
+    """Everything a check needs, read now: all copies of all plans, their reservations and the uncommitted files."""
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); here = pathlib.Path(top or folder).resolve()
+    every = [(n, t.resolve(), s) for n, t, s in copies(folder)]; names = dict.fromkeys(n for n, _, s in every if s is not None and has_work(n, s))
+    rows = [(None, n) for n in names]; hit = match(rows, want) or (match([(None, n) for n in dict.fromkeys(n for n, _, _ in every)], want) if finished else [])
     if len(hit) != 1: raise SystemExit(f'{len(hit) or "no"} plans with open work match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12]))
-    uid = lambda x: (re.match(r'\W*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
-    # the earlier mark goes first; every chat sorts by the same key, so two of them never both think they are first
-    order = lambda n, x: (' '.join((re.search(r'\d{4}-\d\d-\d\d[T ]+\d\d:\d\d(?::\d\d)?', x) or [''])[0].replace('T', ' ').split()), n, int((re.search(r'\d+', uid(x)) or ['0'])[0]))
-    (_, owner, _, b, _), n, _ = hit[0]; owner = pathlib.Path(owner).resolve()
-    if owner != here and (here / n).is_file():
-        b = [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall((here / n).read_text(encoding='utf-8-sig', errors='replace'))]
-        rows.append(((0, here.as_posix(), None, b, None), n, 1))
-    started = {}
-    for (_, t, _, items, _), name, _ in rows:
-        for m, x in items:
-            if m == '~': started.setdefault((name, uid(x) or x), (pathlib.Path(t).resolve(), name, x))
+    n = hit[0][1]
+    if not any(m == n and t == here for m, t, _ in every) and (here / n).is_file(): every.append((n, here, read_plan(here / n)))  # ignored by Git here
+    plans = [(m, t, boxes(s)) for m, t, s in every if s is not None]
     dirty = []; parts = iter(git(here, 'status', '--porcelain', '-z', '-uall').split('\0') if top else [])
     for p in parts:
         if p: dirty.append(p[3:])
         if p[:1] in ('R', 'C'): dirty.append(next(parts))
-    norm = lambda xs: {re.sub(r'\W+', ' ', x.lower()).strip(): x for x in xs or []}
+    return types.SimpleNamespace(here=here, n=n, plans=plans, mine=next((b for m, t, b in plans if m == n and t == here), None), taken=reservations(plans, here),
+                                 dirty=dirty, unreadable=[(t / m).as_posix() for m, t, s in every if s is None])
+
+
+def judge(g, i, mark, text):
+    """What stands in the way of unit i, one line each."""
+    n, here = g.n, g.here; files = paths(text, here); found = []; norm = lambda xs: {re.sub(r'\W+', ' ', x.lower()).strip(): x for x in xs or []}
+    if files is None: found.append('  no "files:" in this unit: cannot compare it')
+    found += [f'  UNKNOWN cannot read {p}' for p in g.unreadable]
+    closed = lambda name, unit: [(m, t) for p, t, b in g.plans if p == name for m, x in b if unit and uid(x) == unit and m in 'x!']
+    say = lambda marks: ', '.join(f'[{m}] in {t.as_posix()}' for m, t in marks)
+    apart = [(m, t) for m, t in closed(n, i) if t != here]
+    if apart and mark in ' ~': found.append(f'  copies of the plan differ on {i}: ' + say([(mark, here)] + apart))
+    for k, t, x, lines, trees in g.taken:
+        if mark == '~' and k == same_mark(n, text): continue  # this very mark, or a copy of it
+        known = [p for p in (paths(y, t) for y in lines) if p is not None]; other = [p for ps in known for p in ps]
+        both = sorted({p for p in other for q in files or [] if overlap(p, q)})
+        u1, u2 = norm(field(text, 'uses')), norm([u for y in lines for u in field(y, 'uses') or []]); shared = [u1[w] for w in u1 if w in u2]
+        who = brief(k[0], x); turn = 'your mark is first' if mark == '~' and order(n, text, here) < order(k[0], x, t) else 'their mark is first'
+        note = '' if t == here else f'  [other worktree: {t.as_posix()}]' + ('  [the same mark is also in this folder]' if here in trees else '')
+        done = closed(k[0], k[1]); note += f'  [copies of the plan differ: {say([("~", t)] + done)}]' if done else ''
+        if k[:2] == (n, i): found.append(f'  BUSY same unit: {who}  [{turn}]{note}'); continue
+        if shared: found.append(f'  BUSY uses {", ".join(shared)}: {who}  [{turn}]{note}')
+        if both: found.append(f'  BUSY files {", ".join(both[:6])}: {who}  [{turn}]{note}' if t == here else f'  MERGE files {", ".join(both[:6])}: {who}{note}')
+        if not known and t == here: found.append(f'  UNKNOWN started without "files:": {who}{note}')
+    changed = [p for p in g.dirty if p != n and any(overlap(p.lower(), q) for q in files or [])]
+    if changed: found.append(f'  CHANGED not committed: {", ".join(changed[:8])}' + (f' and {len(changed) - 8} more' if len(changed) > 8 else ''))
+    return found
+
+
+def clash(folder, want, ids):
+    g = gather(folder, want); b = g.mine
+    if b is None: b = next(r[0][3] for r in scan(folder) if r[1] == g.n)
     for i in dict.fromkeys(x.upper() for x in ids):
-        mine = next(((m, x) for m, x in b if uid(x) == i), None)
-        if not mine: raise SystemExit(f'{i} is not in {n}')
-        mark, text = mine; files = paths(text, here); found = []
-        if mark != '~': found.append('  not marked [~] yet: other chats cannot see it. Mark it, then check again')
-        if files is None: found.append('  no "files:" in this unit: cannot compare it')
-        for t, name, x in started.values():
-            if name == n and uid(x) == i: continue
-            other = paths(x, t); both = sorted({p for p in other or [] for q in files or [] if overlap(p, q)})
-            u1, u2 = norm(field(text, 'uses')), norm(field(x, 'uses')); shared = [u1[k] for k in u1 if k in u2]
-            who = f'{name} {" ".join(x.split(" | ")[0].split())[:110]}'; turn = 'your mark is first' if mark == '~' and order(n, text) < order(name, x) else 'their mark is first'
-            if shared: found.append(f'  BUSY uses {", ".join(shared)}: {who}  [{turn}]')
-            if both and t == here: found.append(f'  BUSY files {", ".join(both[:6])}: {who}  [{turn}]')
-            elif both: found.append(f'  MERGE files {", ".join(both[:6])}: {who}  [other worktree: {t.as_posix()}]')
-            if other is None and t == here: found.append(f'  UNKNOWN started without "files:": {who}')
-        changed = [p for p in dirty if p != n and any(overlap(p.lower(), q) for q in files or [])]
-        if changed: found.append(f'  CHANGED not committed: {", ".join(changed[:8])}' + (f' and {len(changed) - 8} more' if len(changed) > 8 else ''))
+        mark, text = next(((m, x) for m, x in b if uid(x) == i), (None, None))
+        if not mark: raise SystemExit(f'{i} is not in {g.n}')
+        found = ([] if mark == '~' else ['  not marked [~] yet: other chats cannot see it. Mark it, then check again']) + judge(g, i, mark, text)
         print(f'{i}: ' + ('look' if found else 'clear')); print(*found, sep='\n', end='\n' if found else '')
+
+
+@contextlib.contextmanager
+def lock(folder, wait=30):
+    """One claim at a time per repository, all worktrees included. The system frees the lock when its process dies, so none is ever
+    stale; the file stays, since deleting it could let two in. It is in the temp folder because a sandbox may make .git read-only."""
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); at = pathlib.Path(top or folder).resolve()
+    if top: at = (at / git(at, 'rev-parse', '--git-common-dir').strip()).resolve()
+    f = pathlib.Path(tempfile.gettempdir()) / f'coord_{hashlib.md5(os.path.normcase(at).encode("utf-8", "replace")).hexdigest()[:16]}.lock'
+    try: o = open(f, 'a+b')
+    except OSError as e: raise SystemExit(f'nothing marked: cannot open the lock file ({e})')
+    with o:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == 'nt': import msvcrt; o.seek(0); msvcrt.locking(o.fileno(), msvcrt.LK_NBLCK, 1)
+                else: import fcntl; fcntl.flock(o, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end: raise SystemExit(f'nothing marked: another claim has held {f.as_posix()} for {wait} s. Try again')
+                time.sleep(.05)
+        try: yield
+        finally:
+            if os.name == 'nt': o.seek(0); msvcrt.locking(o.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def put_mark(path, i, text, stamp):
+    """Turn the [ ] of unit i into [~] with its stamp; every other byte stays. Raises OSError, with the plan untouched, when it cannot."""
+    path = path.resolve(); old = read(path); parts = re.split(rb'(\r\n|\r|\n)', old); moved = OSError('the plan changed during the check; run it again')
+    for k in range(0, len(parts), 2):
+        s = parts[k].decode('utf-8', 'surrogateescape'); bom = '\ufeff' if k == 0 and s.startswith('\ufeff') else ''; s = s[len(bom):]; m = BOX.match(s)
+        if m and uid(((m[1] or '').strip() + ' ' + m[3]).strip()) == i: break
+    else: raise moved
+    if boxes(s.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')) != [(' ', text)]: raise moved
+    head = '' if m[1] else re.match(r'\W*U\d+\b[*_`]*', m[3], re.I)[0]; rest = re.sub(r'^\s*\(base\s[^()]*\)', '', m[3][len(head):])  # a released unit may keep its old stamp
+    gap = '' if not head and s[:m.start(3)].endswith((' ', '\t')) else ' '
+    s = s[:m.start(2)] + '~' + s[m.end(2):m.start(3)] + head + gap + stamp + (rest if rest[:1] in ('', ' ', '\t', ':', '.', ',') else ' ' + rest)
+    parts[k] = (bom + s).encode('utf-8', 'surrogateescape'); tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
+    try:
+        with open(tmp, 'xb') as o: o.write(b''.join(parts)); o.flush(); os.fsync(o.fileno())
+        if os.name != 'nt': shutil.copymode(path, tmp)
+        for left in range(39, -1, -1):
+            if read(path) != old: raise moved
+            try: os.replace(tmp, path); break
+            except PermissionError:  # Windows: someone has the plan open for an instant
+                if not left: raise
+                time.sleep(.05)
+    finally:
+        with contextlib.suppress(FileNotFoundError): tmp.unlink()
+    return boxes(s.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace'))[0][1]
+
+
+def claim(folder, want, ids):
+    """Check and mark as one step: no other claim can read the plans between the two. Returns the exit code."""
+    done, left = [], []
+    with lock(folder):
+        g = gather(folder, want, finished=True); plan = g.here / g.n
+        if g.mine is None: raise SystemExit(f'nothing marked: {g.n} has no readable copy in {g.here.as_posix()}; it is in ' + ', '.join(t.as_posix() for m, t, _ in g.plans if m == g.n))
+        for i in dict.fromkeys(x.upper() for x in ids):
+            mark, text = next(((m, x) for m, x in g.mine if uid(x) == i), (None, '')); found = []
+            if mark is None: why = f'{i} is not in {g.n}'
+            elif mark == '~': why = f'already started: {brief(g.n, text)}. Another chat may be on it, or it was interrupted: the user decides. To release it, put it back to [ ]'
+            elif mark != ' ': why = ('already done' if mark == 'x' else 'blocked') + f' [{mark}]: {brief(g.n, text)}. To redo it, put it back to [ ]'
+            else:
+                found = judge(g, i, mark, text); why = 'something blocks it' if any(re.match(r'  (BUSY|UNKNOWN|no "files:")', l) for l in found) else ''
+                if not why:
+                    stamp = f'(base {git(g.here, "rev-parse", "--short", "HEAD").strip() or "none"}, {time.strftime("%Y-%m-%d %H:%M:%S")})'
+                    try: new = put_mark(plan, i, text, stamp); g.taken.append((same_mark(g.n, new), g.here, new, [new], [g.here]))
+                    except OSError as e: why = f'could not write the plan: {e}'
+            (left if why else done).append(i)
+            print(f'{i}: {"look" if found or why else "clear"}, ' + (f'not marked, {why}' if why else f'marked [~] {stamp}')); print(*found, sep='\n', end='\n' if found else '')
+    print(f'marked in {plan.as_posix()}: {", ".join(done) or "none"}' + (f'; not marked: {", ".join(left)}' if left else '')); return 1 if left else 0
 
 
 ERR = re.compile(r'\b(error|erro|fail(ed|ure|ures)?|falhou|falha|exception|traceback|fatal|assert\w*|panic|warning)\b', re.I)
@@ -281,11 +445,11 @@ def cost(a):
 
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument('cmd', choices=['help', 'list', 'clash', 'run', 'cost']); p.add_argument('what', nargs='?'); p.add_argument('units', nargs='*'); p.add_argument('--days', type=float); p.add_argument('--project', default=''); p.add_argument('--tail', type=int, default=5)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument('cmd', choices=['help', 'list', 'clash', 'claim', 'run', 'cost']); p.add_argument('what', nargs='?'); p.add_argument('units', nargs='*'); p.add_argument('--days', type=float); p.add_argument('--project', default=''); p.add_argument('--tail', type=int, default=5)
     a = p.parse_args()
     if a.cmd == 'run' and not a.units: sys.exit(run(a.what or '', a.tail))
-    if a.cmd == 'clash':
-        if not a.what or not a.units: p.error('clash needs a plan and at least one unit')
-        clash('.', a.what, a.units); sys.exit()
+    if a.cmd in ('clash', 'claim'):
+        if not a.what or not a.units: p.error(f'{a.cmd} needs a plan and at least one unit')
+        sys.exit((clash if a.cmd == 'clash' else claim)('.', a.what, a.units))
     if a.units: p.error('unexpected: ' + ' '.join(a.units) + ' (put the command in quotes)')
     print(HELP) if a.cmd == 'help' else cost(a) if a.cmd == 'cost' else show('.', a.what) if a.what else pending('.')
