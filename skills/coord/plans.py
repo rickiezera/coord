@@ -11,8 +11,10 @@ unit's evidence line in the plan; the command it runs does whatever it does).
   python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
   python plans.py verify <plan> u3 [--cmd "command"] [--tail 5]   runs the test and records the result under the unit; exit code of the command
   python plans.py evidence [plan] [u3 ...] [--json]   per unit: valid, stale, failed or none; writes nothing
-  python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
-  python plans.py cost [session-id]       tokens used by a session and its agents (default: this session)
+  python plans.py run "command" [--tail 5] [--rtk]   full output goes to a temp file; prints exit code, grouped errors and the end. On Windows
+                                          it uses Git Bash when installed, else cmd. --rtk: through RTK, only if asked for
+  python plans.py logs [last|name|path] ["text"] [--regex] [--context 2] [--max 20] [--lines 10-40]   list, search or read those files
+  python plans.py cost [session-id] [--plan text] [--json]   tokens used by a session and its agents (default: this session), per unit
   python plans.py cost --days 7 [--project text]   sessions that used /coord against those that did not (Claude Code only)
 """
 import argparse, collections, contextlib, functools, hashlib, os, pathlib, re, shutil, subprocess, sys, tempfile, time, types
@@ -42,9 +44,11 @@ HELP = '''/coord plan <request>          write the plan to a file and say how to
 /coord run <plan> all          run everything, still stopping at each approval point
 /coord list                    plans with pending work
 /coord list <plan>             the plan item by item, with what is already done
+/coord ready <plan>            what can start now, and why the rest has to wait
+/coord doctor <plan>           what is inconsistent in the plan, and how to fix it
 /coord add <plan> <request>    fit something new into the plan, without running it
 /coord fix <plan> u3 <problem> reopen one unit that came out wrong and fix only that
-/coord cost                    what this chat used, agents included
+/coord cost                    tokens this chat used, agents included
 /coord help                    this list
 
 In Codex, type $coord instead of /coord.
