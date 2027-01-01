@@ -10,22 +10,20 @@ A skill for [Claude Code](https://code.claude.com/docs) and [Codex](https://lear
 [![release](https://img.shields.io/github/v/release/rickiezera/coord)](https://github.com/rickiezera/coord/releases)
 [![license](https://img.shields.io/github/license/rickiezera/coord)](LICENSE)
 
-[Install](#-install) · [Quick start](#-quick-start) · [Commands](#-commands) · [How it works](#-how-it-works) · [FAQ](#-faq)
+[Install](#-install) · [Update](#-update) · [Quick start](#-quick-start) · [Commands](#-commands) · [How it works](#-how-it-works) · [FAQ](#-faq)
 
 </div>
 
 ---
 
-Long AI coding chats get expensive: every call reads the whole conversation again. Starting lots of agents can be just as wasteful, because each one has to rediscover your project.
+Long AI coding chats use a lot of tokens: every call reads the whole conversation again. Starting lots of agents can be just as wasteful, because each one has to rediscover your project.
 
 `coord` splits the work into **units** and writes them to a Markdown plan. Each unit goes to one new agent with a short, precise brief. The main chat only manages the plan and checks the results.
 
-- 💸 **Fewer tokens wasted.** Agents start without your chat history, and are told where to look.
 - 🔁 **Resume anywhere.** Out of quota, crashed or closed the chat? Run the same command again.
 - ✋ **You stay in charge.** Work is grouped into sessions, and each one ends where you test or decide.
-- ⚡ **Parallel when it pays.** The skill decides by itself when independent units can run at the same time, and tells you.
-- 🚦 **Two chats, no collisions.** Before each unit, it looks for other plans in progress that touch the same files.
-- ✅ **Checked, not assumed.** Every unit has its own check, and the main chat runs it before closing the unit.
+- ⚡ **Parallel when it pays.** Independent units can run at the same time, and the chat tells you which.
+- ✅ **Checked, not assumed.** Every unit has its own check, run before the unit is closed.
 
 ## 📦 Install
 
@@ -57,17 +55,19 @@ npx skills add rickiezera/coord -g -a claude-code -a codex
 Python is still needed to run the skill.
 </details>
 
-<details>
-<summary><b>Update or uninstall</b></summary>
+## 🔄 Update
+
+From version 1:
 
 ```sh
 git -C coord pull
 python coord/install.py              # update
-python coord/install.py --uninstall  # remove
+python coord/install.py --uninstall  # or remove it
 ```
 
-The installer never deletes anything. If it finds a different copy, it moves it to `skill-backups`, next to the `skills` folder.
-</details>
+Installed with `npx`? Update it the way you installed it. Then open a new chat. Your old plans keep working, unchanged.
+
+**Keep only one copy.** With two skills named `coord`, one for your user and one in the project, Codex loaded neither with `$coord`. The installer never deletes: a different copy it replaces goes to `skill-backups`, next to the `skills` folder. It does not look inside your projects.
 
 ## 🚀 Quick start
 
@@ -103,9 +103,11 @@ The installer never deletes anything. If it finds a different copy, it moves it 
 | `/coord run <plan> all` | Goes session by session, still stopping at each approval |
 | `/coord list` | Shows the plans with pending work |
 | `/coord list <plan>` | Shows one plan item by item, with what is done |
+| `/coord ready <plan>` | Shows what can start now, and why the rest has to wait |
+| `/coord doctor <plan>` | Shows what is inconsistent in the plan, and how to fix it |
 | `/coord add <plan> <request>` | Fits a new idea into the plan, without running it |
 | `/coord fix <plan> u3 <what is wrong>` | Reopens and fixes only that unit |
-| `/coord cost` | Shows what this chat used, agents included |
+| `/coord cost` | Shows the tokens this chat used, agents included |
 | `/coord help` | Lists the commands |
 
 `<plan>` can be just part of the file name. Leave it out to use the plan from this chat, or the only pending one in the folder.
@@ -125,56 +127,82 @@ flowchart LR
     G --> C
 ```
 
-The plan is a normal Markdown file in your project, so you can read it, edit it and commit it:
+The plan is a normal Markdown file in your project, so you can read it, edit it and commit it. An existing TODO with checkboxes works too, and keeps its format.
 
 ```markdown
 # checkout
 Goal: customers pay by card and get a receipt | Folder: ~/shop | Read first: docs/api.md | Out of scope: refunds
 ## S1: Payment
-- [x] U1 Create the order table | files: db/ | after: none | check: pytest tests/db
-- [~] U2 Charge the card | files: pay/ | after: U1 | check: pytest tests/pay
-**Stop: make a test purchase**
+- [x] U1 Create the order table | files: db/ | after: none | check: `pytest tests/db`
+  - evidence: pass | exit 0 | rev 1a2b3c4+changes | files 9f8e7d6c5b4a | 2027-01-01 14:05:00 | pytest tests/db
+- [x] U2 Charge the card | files: pay/ | after: U1 | check: `pytest tests/pay` | review: yes
+**Stop: make a test purchase** (approved 2027-01-01)
 ## S2: Email
-- [ ] U3 Send the receipt | files: mail/ | after: U2 | check: pytest tests/mail
+- [~] U3 Send the receipt | files: mail/ | after: U2 | check: `pytest tests/mail`
+- [ ] U4 Show the receipt in the account page | files: web/ | after: U3 | check: the receipt opens from the order list
+**Stop: read the email you received**
 ```
 
 `[ ]` to do · `[~]` started, not closed · `[x]` done · `[!]` blocked
 
-**Where the savings come from**
+`(approved YYYY-MM-DD)` records that you passed a Stop. `review: yes` is optional: one more fresh agent reviews that unit.
 
-- **One unit, one new agent.** Old context is not carried from one unit to the next.
-- **Agents only when they help.** Tiny units are done directly, with no agent.
-- **Briefs that point.** Agents get files, symbols and limits, and reply in 15 lines or fewer.
-- **The right model for the job.** Simple searches and well-specified units can use a cheaper model, where your tool allows it.
-- **Quiet commands.** Long output is saved to a temporary file. The chat sees the exit code, the errors and the last lines.
+**What the script checks by itself**
 
-How much you save depends on the work. Use `/coord cost` to measure it on your own projects.
+- **Reservation.** A unit is checked and marked `[~]` in one step, against every copy of every plan in the repository, worktrees included, and against uncommitted changes.
+- **Plan validation.** Repeated IDs, cycles, missing dependencies and invalid states are errors. The rest are warnings.
+- **Test evidence.** A `check` written as a command is run and recorded under the unit. If the unit's files change later, the record is stale. Only those files are watched, not what they depend on.
+- **Searchable logs.** Long output goes to a file. The chat gets the exit code, the errors and the last lines, and can search the rest.
+
+**Where savings are expected to come from**
+
+- A new agent per unit does not carry the history of the units before it.
+- Small units keep each agent's context short. One that grows too big stops at a clean point, and a fresh one continues.
+- Briefs point to files and symbols, replies are short, and long output stays out of the context.
+- Well-specified work can go to a lighter model, where your tool allows it.
+
+Coordinating uses tokens too, so a small task may not be worth it. Measure it on your own projects with `/coord cost`.
+
+## 🔒 Privacy
+
+- Commands run through the script (`plans.py run`, which agents are asked to use for long commands) are kept **with their output** in a `coord` folder inside the system temp folder. coord does not delete them. Do not put secrets in commands.
+- Evidence lines are written in the plan, command included, with obvious secrets masked. Masking can miss some, so read the plan before you share it.
+- `cost` reads session logs already on your computer. The script sends nothing anywhere.
 
 ## ❓ FAQ
 
 **Does it start on its own?**
-No. It only runs when you type the command.
+No. It only runs when you type the command. It replies in your language.
 
 **Will it commit my code?**
-Only if you or your project's rules allow commits. `CLAUDE.md` and `AGENTS.md` take priority over the skill.
-
-**I already have a TODO file. Can I use it?**
-Yes. Existing Markdown plans with checkboxes work, and keep their format.
+Only if you or your project's instructions ask for commits. `CLAUDE.md` and `AGENTS.md` take priority over the skill.
 
 **What does `cost` read?**
-Session logs already on your computer. The script sends nothing anywhere. It reports tokens, in Claude Code and in Codex: new input, cache write, cache read and output, as far as the logs of each have them.
+The session logs of Claude Code and Codex. It reports tokens only: new input, cache write, cache read and output, as far as each log has them.
+
+**Do I need RTK?**
+No. It is optional, and used only if you or your project ask for it.
 
 **Does it run several agents at once?**
-When it saves time and is safe: the units don't depend on each other, write different files and don't compete for the same build, port or database. Up to 4 at once; otherwise, one at a time. To change that, say so in your request or in `CLAUDE.md`/`AGENTS.md`.
+When it saves time and is safe: the units don't depend on each other, write different files and don't compete for the same build, port or database. Up to 4 at once. To change that, say so in your request or in `CLAUDE.md`/`AGENTS.md`.
 
 **Can I run two plans at the same time?**
-Yes, in separate chats. Before starting a unit, `coord` compares its files with the units in progress in every plan of the repository, worktrees included, and with your uncommitted changes. If something is taken, it does another unit or stops and tells you. It relies on the files listed in the plans, and it does not see other repositories or chats that don't use `coord`, except through the uncommitted changes they leave. For two big plans, a Git worktree for each is still the safest choice.
+Yes, in separate chats. Reserving a unit is atomic and sees every copy of the plans in the repository: if another unit in progress has its files, `coord` does another one or stops and tells you. The limits:
 
-**Which languages does it speak?**
-It replies in yours.
+- It relies on the files listed in the plans.
+- Chats that see different temp folders (some sandboxes) do not share the lock.
+- Other repositories, and chats that don't use `coord`, are not seen, except through uncommitted changes in this repository.
+
+For two big plans, a Git worktree for each is still the safest choice.
 
 **How well tested is it?**
-The scripts have automated tests on Windows, macOS and Linux. In Claude Code, `plan` and `run` were also tried in real chats. In Codex, only loading the skill was confirmed for 1.0, not a full run. If something looks off, please [open an issue](https://github.com/rickiezera/coord/issues).
+
+- The scripts have automated tests, run locally on Windows.
+- CI is set up for Linux, macOS and Windows with Python 3.9 and 3.13, but has not run for this version yet.
+- Codex: tried live on Windows with `codex exec`. Results, known problems and what was not tried are in the [integration notes](docs/integration.md).
+- Claude Code: version 1 was used there. This version's skill text has not been tried live there.
+
+If something looks off, please [open an issue](https://github.com/rickiezera/coord/issues).
 
 ## 🤝 Contributing
 
@@ -183,6 +211,10 @@ Issues and pull requests are welcome. The skill's instructions are in [`SKILL.md
 ```sh
 python -m unittest discover tests
 ```
+
+## 🙏 Credits
+
+Some ideas were inspired by Planning with Files, Superpowers, RTK, Context Mode and Caveman.
 
 ## 📄 License
 
