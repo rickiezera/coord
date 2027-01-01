@@ -1,0 +1,144 @@
+"""cost: units, tries, rework and what the logs do not say, from synthetic Claude Code and Codex logs."""
+import json, pathlib, sys, unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from test_coord import PLANS, Base
+
+OPUS, SONNET = 'claude-opus-5-6', 'claude-sonnet-5-6'
+
+
+def call(i, model=OPUS, inp=100_000, out=10_000, **more):
+    return {'type': 'assistant', 'message': {'id': i, 'model': model, 'usage': {'input_tokens': inp, 'output_tokens': out, **more}}}
+
+
+def user(text): return {'type': 'user', 'message': {'role': 'user', 'content': text}}
+
+
+class Usage(Base):
+    def setUp(self):
+        super().setUp(); self.claude, self.codex = self.home / 'cc', self.home / 'cx'
+        self.env.update(CLAUDE_CONFIG_DIR=str(self.claude), CODEX_HOME=str(self.codex))
+
+    def write(self, f, rows):
+        f.parent.mkdir(parents=True, exist_ok=True); f.write_text(''.join((r if isinstance(r, str) else json.dumps(r)) + '\n' for r in rows), encoding='utf-8')
+
+    def session(self, sid, main, folder='proj', **agents):
+        """agents: name=(first message, description or None, *rows)"""
+        d = self.claude / 'projects' / folder; self.write(d / f'{sid}.jsonl', main)
+        for n, (brief, desc, *rows) in agents.items():
+            self.write(d / sid / 'subagents' / f'agent-{n}.jsonl', [{'type': 'attachment'}, user(brief), *rows])
+            if desc: (d / sid / 'subagents' / f'agent-{n}.meta.json').write_text(json.dumps({'description': desc}))
+
+    def rollout(self, i, root, total, *texts, cwd='/w/proj', late=()):
+        msg = lambda role, t: {'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': [{'type': 'input_text', 'text': t}]}}
+        u = {'input_tokens': total, 'cached_input_tokens': total // 2, 'output_tokens': 10, 'total_tokens': total + 10}
+        self.write(self.codex / 'sessions' / '2027' / f'rollout-{i}.jsonl', [
+            {'type': 'session_meta', 'payload': {'id': i, 'session_id': root, 'cwd': cwd}}, {'type': 'turn_context', 'payload': {'model': 'gpt-x'}},
+            msg('user', '# AGENTS.md instructions'), *(msg('user', t) for t in texts), msg('assistant', 'ok'), *(msg('user', t) for t in late),
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': None}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'total_token_usage': u}}}])
+
+    def cost(self, *a, **env): return self.py(PLANS, 'cost', *a, **env)
+
+    def data(self, *a, **env): return json.loads(self.cost(*a, '--json', **env))
+
+    def test_units_tries_and_rework(self):
+        self.session('s1', [call('m')], a=('coord: shop U3\nDo it', None, call('a')), b=('coord: shop U3 try 2\nAgain', None, call('b', SONNET)),
+                     c=('coord: shop U4 fix\nRepair', None, call('c')), d=('Look around', None, call('d')))
+        o = self.cost('s1'); self.assertTrue(o.startswith('US$ 2.70 list price (main 0.60, agents 2.10); 4 agents'), o)
+        for s in ('U3 | 1+2 | 2 | 220k | 0.90 | opus-5-6, sonnet-5-6', 'U4 | fix | 1 | 110k | 0.60', 'first try): 2 agents, 220k tokens, US$ 0.90', 'unattributed: 1 agents', 'coordinator: 110k tokens, US$ 0.60 (measured', 'prices of 2026-12-31'): self.assertIn(s, o)
+        self.assertNotIn('estimated', o); self.assertNotIn('warning', o)
+        d = self.data('s1'); self.assertEqual((d['format'], d['prices_date'], d['warnings']), (1, '2026-12-31', []))
+        u = d['units'][0]; self.assertEqual((u['plan'], u['unit'], u['basis'], [t['attempt'] for t in u['tries']]), ('shop', 'U3', 'measured', [1, 2]))
+        self.assertEqual(u['tries'][1]['executors'][0]['id'], 'agent-b'); self.assertEqual(d['rework']['agents'], 2)
+        parts = [d['coordinator'], d['unattributed'], *d['units']]
+        for k in d['total']['tokens']: self.assertEqual(d['total']['tokens'][k], sum(p['tokens'][k] for p in parts), k)
+        self.assertAlmostEqual(d['total']['usd'], sum(p['usd'] for p in parts))
+
+    def test_tag_counts_only_on_the_first_line_of_the_brief(self):
+        for n, brief in enumerate(('Do it\ncoord: shop U3', ' coord: shop U3', '> coord: shop U3', 'coord: shop U3 and more', 'Coord: shop U3', 'coord: U3', 'coord: shop U3 try x')):
+            self.session(f's{n}', [call('m')], a=(brief, None, call('a'), user('coord: shop U9')))
+            self.assertEqual(self.data(f's{n}')['units'], [], brief)
+        self.session('list', [call('m')], a=([{'type': 'text', 'text': '<system-reminder>x</system-reminder>'}, {'type': 'text', 'text': 'coord: my shop U3\r\nDo'}], None, call('a')))
+        self.assertEqual(self.data('list')['units'][0]['plan'], 'my shop')
+
+    def test_description_is_only_an_estimate(self):
+        self.session('s1', [call('m')], a=('Do it', 'U2 plan parser', call('a')), b=('Do it', 'Check U2', call('b')), c=('coord: shop U5', 'U7 wrong', call('c')), d=('More', 'U2 parser', call('d')), e=('x', 'U6 x try 2', call('e')))
+        o = self.cost('s1'); self.assertIn('U2~ | 1 | 2', o); self.assertIn('~ estimated', o); self.assertIn('US$ 0.60 (estimated)', o); self.assertIn('warning: 2 agents of U2 do not say which try', o)
+        d = self.data('s1'); self.assertEqual([(u['unit'], u['basis'], u['plan']) for u in d['units']], [('U2', 'estimated', 'shop'), ('U5', 'measured', 'shop'), ('U6', 'estimated', 'shop')])
+        self.assertEqual(d['unattributed']['agents'], 1); self.assertEqual(d['coordinator']['basis'], 'measured')
+
+    def test_plain_session_stays_one_line(self):
+        self.session('s1', [call('m')], a=('Do it', None, call('a'))); self.assertEqual(len(self.cost('s1').splitlines()), 1)
+
+    def test_unknown_model(self):
+        self.session('s1', [call('m'), call('n', 'zeta-9', 200_000), call('z', '<synthetic>', 0, 0)], a=('coord: shop U1', None, call('a', 'zeta-9')))
+        o = self.cost('s1')
+        for s in ('US$ 0.60 list price', 'calls 2+1', 'peak main 200k', 'INCOMPLETE, no price for zeta-9', 'warning: 2 calls of zeta-9 have no known price', 'U1 | 1 | 1 | 110k | 0.00+', '+ incomplete'): self.assertIn(s, o)
+        self.assertNotIn('synthetic', o)
+        d = self.data('s1'); self.assertFalse(d['total']['usd_complete']); self.assertEqual(d['total']['unpriced_tokens'], {'zeta-9': 320_000}); self.assertEqual(d['total']['tokens']['total'], 430_000)
+        self.session('s2', [call('m', 'claude-opus-7')]); self.assertIn('priced as the newest known model', self.cost('s2'))
+
+    def test_token_classes(self):
+        self.session('s1', [call('m', inp=1, out=2, cache_creation_input_tokens=30, cache_read_input_tokens=400, cache_creation={'ephemeral_5m_input_tokens': 10})])
+        t = self.data('s1')['total']; self.assertEqual(t['tokens'], dict(input=1, cache_write=30, cache_read=400, output=2, total=433))
+        self.assertAlmostEqual(t['usd'], (1 * 4 + 20 * 8 + 10 * 5 + 400 * .2 + 2 * 20) / 1e6)
+
+    def test_strange_claude_lines_are_reported(self):
+        odd = [call('m'), '{"usage" broken', '[1, "usage"]', {'type': 'assistant', 'message': {'id': 'q', 'model': OPUS, 'usage': {'tokens': 5}}}, {'type': 'assistant', 'message': {'id': 'r', 'usage': 7}},
+               {'type': 'assistant', 'message': 'usage'}, {'type': 'assistant', 'uuid': 'k', 'message': {'model': OPUS, 'usage': {'input_tokens': 5, 'output_tokens': 'many'}}},
+               call('v', video_tokens=9), {**call('w'), 'isSidechain': True}]
+        self.session('s1', odd, a=('x', None)); self.write(self.claude / 'projects/proj/s1/subagents/workflows/w/journal.jsonl', [{'type': 'started'}])
+        o = self.cost('s1'); self.assertIn('1 agents; calls 3+0', o)
+        for s in ('2 log lines are not JSON objects', '3 assistant lines have no usage', '1 messages have no id', '1 usage entries have a value that is not a number', 'unknown field video_tokens', '1 agent lines inside a main log', '1 log files have no usage recognised'): self.assertIn(s, o)
+
+    def test_unfinished_last_line_is_normal(self):
+        self.session('s1', [call('m')]); f = self.claude / 'projects/proj/s1.jsonl'; f.write_text(f.read_text() + '{"usage": ')
+        self.assertNotIn('warning', self.cost('s1'))
+
+    def test_agents_logged_next_to_the_session(self):
+        self.session('s1', [call('m')]); self.write(self.claude / 'projects/proj/agent-9.jsonl', [{**user('coord: shop U1'), 'sessionId': 's1'}, {**call('a'), 'sessionId': 's1', 'isSidechain': True}])
+        self.assertIn('agents 0.60); 1 agents', self.cost('s1')); self.assertIn('110k tokens, US$ 0.60 (measured', self.cost('--plan', 'shop'))
+
+    def test_plan_across_chats_and_tools(self):
+        self.session('s1', [call('m1')], a=('coord: shop U1', None, call('a')), b=('hi', None, call('b')))
+        self.session('s2', [call('m1'), call('m2')], folder='proj-wt', a=('coord: shop U1 try 2', None, call('c')))  # resumed: repeats m1
+        self.session('s3', [call('m3')], a=('coord: other U1', None, call('d'))); self.session('s4', [call('m4')], a=('hi', 'U1 x', call('e')))
+        self.rollout('r', 'r', 1000); self.rollout('k', 'r', 500, 'coord: shop U2\nGo', late=['coord: shop U8'])
+        o = self.cost('--plan', 'SHO')
+        for s in ('plan shop: 552k tokens, US$ 3.00+; chats: 2 claude, 1 codex', 'U1 | 1+2 | 2 | 220k | 1.20 |', 'U2 | 1 | 1 | 510 | - | gpt-x', 'coordinator: 221k tokens, US$ 1.20+', '3 project folders'): self.assertIn(s, o)
+        d = self.data('--plan', 'shop'); self.assertEqual([u['unit'] for u in d['units']], ['U1', 'U2']); self.assertEqual(d['scope']['chats'], {'claude': 2, 'codex': 1})
+        self.assertEqual(self.data('--plan', 'shop', '--project', 'proj-wt')['rework']['agents'], 1)
+        self.py(PLANS, 'cost', '--plan', 'zzz', code=1); self.py(PLANS, 'cost', '--plan', 'o', code=1); self.py(PLANS, 'cost', 's1', '--plan', 'shop', code=1)
+
+    def test_plan_named_only_in_the_command(self):
+        ask = user('<command-name>/coord</command-name><command-args>run shop s2</command-args>')
+        self.session('s1', [ask, call('m')], a=('Do it', 'U2 pay', call('a'))); self.session('s2', [call('n')], a=('Do it', 'U3 pay', call('b')))
+        d = self.data('--plan', 'shop'); self.assertEqual([(u['plan'], u['unit'], u['basis']) for u in d['units']], [('shop', 'U2', 'estimated')])
+
+    def test_two_plans_in_one_chat(self):
+        self.session('s1', [call('m')], a=('coord: shop U1', None, call('a')), b=('coord: blog U1', None, call('b')))
+        o = self.cost('s1'); self.assertIn('shop U1 |', o); self.assertIn('blog U1 |', o)
+        o = self.cost('--plan', 'shop'); self.assertIn('also ran blog', o); self.assertIn('plan shop: 220k tokens', o)
+
+    def test_codex_chat(self):
+        self.rollout('r', 'r', 1000); self.rollout('k', 'r', 500, 'coord: shop U2 try 2\nGo'); self.rollout('j', 'r', 300, 'Look', late=['coord: shop U9'])
+        o = self.cost(CODEX_THREAD_ID='r'); self.assertTrue(o.startswith('1,830 tokens (main 1,010, agents 820); 2 agents; input 1,800 of which 900 cached (50%); output 30.'), o)
+        for s in ('U2 | 2 | 1 | 510 | - | gpt-x', 'unattributed: 1 agents, 310 tokens', 'first try): 1 agents, 510 tokens'): self.assertIn(s, o)
+        d = self.data('r'); self.assertIsNone(d['total']['usd']); self.assertEqual(d['total']['tokens'], dict(input=900, cache_write=0, cache_read=900, output=30, total=1830))
+
+    def test_strange_codex_logs_are_reported(self):
+        d = self.codex / 'sessions'; count = lambda u: {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': u}}
+        self.write(d / 'rollout-a.jsonl', [{'type': 'session_meta', 'payload': {'id': 'a'}}, count({'total_token_usage': {'total_tokens': 50}}), count({'total_token_usage': {'total_tokens': 20}}), count({'sum': 1}), '{"token_count"'])
+        self.write(d / 'rollout-b.jsonl', ['nope']); self.write(d / 'rollout-c.jsonl', [[1]]); self.write(d / 'rollout-d.jsonl', [{'type': 'session_meta', 'payload': {'id': 'd', 'session_id': 'a'}}])
+        o = self.cost('a')
+        for s in ('50 tokens', 'went backwards', '1 Codex token counts are in an unknown format', '2 Codex logs have no recognisable header', '1 Codex chats have no token count', '1 log lines are not JSON objects'): self.assertIn(s, o)
+
+    def test_days(self):
+        rows = [call(f'm{i}') for i in range(6)]; self.session('s1', rows); self.session('s2', [user('<command-name>/coord</command-name>'), *rows, call('x', 'zeta-9')])
+        o = self.cost('--days', '1'); self.assertIn('with /coord: 1 sessions, US$ 3.60 (INCOMPLETE), 7 calls', o); self.assertIn('without: 1 sessions, US$ 3.60, 6 calls', o); self.assertIn('warning: 1 calls of zeta-9', o)
+        g = self.data('--days', '1')['groups']; self.assertEqual([(x['coord'], x['usd_complete']) for x in g], [(True, False), (False, True)])
+
+
+if __name__ == '__main__':
+    unittest.main()
