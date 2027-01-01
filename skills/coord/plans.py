@@ -3,6 +3,7 @@
   python plans.py help                    the commands of /coord
   python plans.py list                    plans with open work in the repo and its worktrees
   python plans.py list <plan>             that plan, item by item
+  python plans.py check <plan>            errors and warnings in the plan, with line numbers; writes nothing, exit 1 only with errors
   python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
   python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
@@ -14,15 +15,14 @@ import argparse, collections, contextlib, functools, hashlib, os, pathlib, re, s
 sys.dont_write_bytecode = True  # the installer compares folders, so no __pycache__ in the installed one
 HERE = os.path.dirname(os.path.realpath(__file__))
 if sys.path[:1] != [HERE]: sys.path.insert(0, HERE)  # these modules, never a logs.py or usage.py of the user's project
-import logs, usage
+import logs, parse, usage
+from parse import BOX, NEXT, STAMP, STOP, boxes, decode, field, overlap, paths, uid
 from usage import price
 
 sys.stdout.reconfigure(encoding='utf-8')
-BOX = re.compile(r'(?m)^\s*(?:[-*+]|\d+[.)]|\|)?\s*(U\d+\s*)?\[([ xX~!])\]\s*(.*)$')
 NAME = re.compile(r'(todo|plan|plano|roadmap|tasks?|tarefas?|backlog)', re.I)
 HOME = re.compile(r'(^|/)(plans|planos|tasks|checkpoints)/[^/]+\.md$', re.I)
 OLD = re.compile(r'(^|/)(archive|arquivo|node_modules|third_party|vendor)/', re.I)
-NEXT = re.compile(r'(?mi)^#+\s*(?:pr[óo]xim|next)[^\n]*\n+([^\n#]+)')
 
 
 def git(d, *a):
@@ -59,11 +59,7 @@ def read(p):
 
 
 def read_plan(p):
-    return re.sub('\r\n?', '\n', read(p).decode('utf-8-sig', 'replace'))
-
-
-def boxes(s):
-    return [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall(s)]
+    return decode(read(p))
 
 
 def has_work(n, s):
@@ -116,11 +112,25 @@ def show(folder, want):
     (when, t, c, b, nx), n, k = hit[0]; print(f'{t}/{n}\n{c["x"]} done, {c["~"]} started, {c["!"]} blocked, {c[" "]} open'); head = None; shown = 0
     for l in (pathlib.Path(t) / n).read_text(encoding='utf-8-sig', errors='replace').splitlines():
         if l.startswith('#'): head = l.lstrip('# ').strip(); continue
-        m = BOX.match(l); stop = re.match(r'\W*(stop|pare|parar)\b', l, re.I)
+        m = BOX.match(l); stop = STOP.match(l)
         if not (m or stop) or shown >= 80: continue
         if head: print(f'\n{head}'); head = None
         shown += 1; print(f'  [{m[2].lower()}] ' + ' '.join(((m[1] or '').strip() + ' ' + m[3]).split(' | ')[0].split())[:120] if m else '  -- ' + l.strip('* ')[:120])
     if not b and nx: print(f'\nnext: {nx[1].strip()[:200]}')
+
+
+def check(folder, want):
+    """The copy of the current folder, which is the one claim marks, or else the one that list shows. Exit code 2: there is no such plan."""
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); here = pathlib.Path(top or folder).resolve(); f = pathlib.Path(folder) / want
+    if not f.is_file():
+        rows = [(None, n) for n in dict.fromkeys(n for n, _, _ in copies(folder))]; hit = match(rows, want)
+        if len(hit) != 1: print(f'{len(hit) or "no"} plans match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12])); return 2
+        n = hit[0][1]; f = here / n
+        if not f.is_file(): here = pathlib.Path(next(r[0][1] for r in scan(folder, True) if r[1] == n)); f = here / n
+    plan = parse.parse(read_plan(f)); found = parse.problems(plan, here); errors = sum(kind == 'error' for _, kind, _ in found); print(f.resolve().as_posix())
+    for line, kind, x in found: print(f'line {line}: {kind}: {x}')
+    count = lambda n, what: f'{n} {what}' + 's' * (n != 1)
+    print(f'{count(len(plan.units), "unit")}, {count(errors, "error")}, {count(len(found) - errors, "warning")}'); return 1 if errors else 0
 
 
 def pending(folder):
@@ -133,45 +143,6 @@ def pending(folder):
         if nx and not c[' ']: print(f'   next: {nx[1].strip()[:150]}')
     if not rows: print('no plan with open work found')
     elif len(rows) > 15: print(f'... {len(rows) - 15} older plans not shown')
-
-
-def field(text, name):
-    """The value of `| name: ...` in a unit line; None when the unit does not declare it."""
-    m = re.search(r'\|\s*' + name + r'\s*:([^|]*)', text, re.I)
-    return None if not m else [x for x in (re.sub(r'\([^()]*\)(?=\s|$)|`', '', p).strip() for p in re.split(r'[,;](?![^{}]*\})', m[1])) if x and x.lower() not in ('none', '-')]
-
-
-def paths(text, tree):
-    """The unit's files, relative to the tree and in lower case (Windows and macOS ignore case)."""
-    raw = field(text, 'files?')
-    if raw is None: return None
-    out = []
-    for p in raw:
-        for q in [p] if ' ' not in p or (tree / p).exists() else p.split():
-            q = q.replace('\\', '/').lower(); root = tree.as_posix().lower() + '/'
-            out.append(re.sub(r'^(\./)+', '', q[len(root):] if q.startswith(root) else q).strip('/') or '.')
-    return out
-
-
-def overlap(a, b):
-    """Same path, one inside the other, or a pattern (* ? {a,b}) that may reach the other. [x] is literal: some frameworks use it in names."""
-    inside = lambda x, y: y == '.' or x == y or x.startswith(y + '/')
-    base = lambda p: '/'.join(p.split('/')[:next(i for i, s in enumerate(p.split('/')) if re.search(r'[*?{]', s))]) or '.'
-    wild = [bool(re.search(r'[*?{]', p)) for p in (a, b)]
-    if not any(wild): return inside(a, b) or inside(b, a)
-    if all(wild): return inside(base(a), base(b)) or inside(base(b), base(a))
-    glob_, p = (a, b) if wild[0] else (b, a)
-    turn = {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]', '{': '(?:', '}': ')', ',': '|'}
-    rx = ''.join(turn.get(t) or re.escape(t) for t in re.findall(r'\*\*/|\*\*|.', glob_))
-    try: return inside(base(glob_), p) or bool(re.fullmatch(rx + '(?:/.*)?', p))
-    except re.error: return True
-
-
-STAMP = re.compile(r'\(base\s+([^,()]*?)\s*,\s*(\d{4}-\d\d-\d\d[T ]+\d\d:\d\d(?::\d\d)?)\s*\)', re.I)
-
-
-def uid(x):
-    return (re.match(r'\W*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
 
 
 def brief(n, x):
@@ -230,7 +201,7 @@ def gather(folder, want, finished=False):
 
 def judge(g, i, mark, text):
     """What stands in the way of unit i, one line each."""
-    n, here = g.n, g.here; files = paths(text, here); found = []; norm = lambda xs: {re.sub(r'\W+', ' ', x.lower()).strip(): x for x in xs or []}
+    n, here = g.n, g.here; files = paths(text, here); found = []; norm = parse.resources
     if files is None: found.append('  no "files:" in this unit: cannot compare it')
     found += [f'  UNKNOWN cannot read {p}' for p in g.unreadable]
     closed = lambda name, unit: [(m, t) for p, t, b in g.plans if p == name for m, x in b if unit and uid(x) == unit and m in 'x!']
@@ -342,6 +313,7 @@ def commands(sub):
     sub.add_parser('help').set_defaults(go=lambda a: print(HELP))
     sub.choices['help'].add_argument('what', nargs='?')
     c = sub.add_parser('list'); c.add_argument('what', nargs='?'); c.set_defaults(go=lambda a: show('.', a.what) if a.what else pending('.'))
+    c = sub.add_parser('check'); c.add_argument('what'); c.set_defaults(go=lambda a: check('.', a.what))
     for name, f in (('clash', clash), ('claim', claim)):
         c = sub.add_parser(name); c.add_argument('what', nargs='?'); c.add_argument('units', nargs='*')
         c.set_defaults(go=lambda a, c=c, f=f: f('.', a.what, a.units) if a.what and a.units else c.error(f'{a.cmd} needs a plan and at least one unit'))
