@@ -199,7 +199,7 @@ For two big plans, a Git worktree for each is still the safest choice.
 
 **How well tested is it?**
 
-- The scripts have automated tests. CI runs them on Linux, macOS and Windows, with Python 3.9 and 3.13.
+- The scripts have automated tests. For v1.2.0 they passed on Linux and Windows, with Python 3.9 and 3.13. On macOS they had not run at release time: GitHub had no machine available.
 - Codex: tried live on Windows with `codex exec`. Results, known problems and what was not tried are in the [integration notes](docs/integration.md).
 - Claude Code: earlier versions were used there. The skill text of v1.2.0 has not been tried live there.
 
