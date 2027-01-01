@@ -8,8 +8,10 @@ parse(text) -> Plan: title, sessions. plan.units is every unit in file order. Li
            session (the n above), below ([(line, text)] indented under it), text (the line from its id on, as boxes() gives it)
   files, uses, after, check are None when the line does not declare them; `none` gives []. after has every id of a range.
   A session is a heading called S1, Phase 2..., or one with checkboxes or a Stop below it; units under no such heading make one too.
-  Code blocks and table rows are never units here. boxes(), which list, clash and claim use, does read them.
+  Code blocks and table rows are never units here. marks() and boxes(), which list, clash and claim use, read table rows and boxes without
+  an id too, and skip code blocks: see skipped(). A block that never closes hides nothing: it is read as plain text (plan.open_fence).
 problems(plan, tree) -> [(line, 'error' or 'warning', message)], errors first.
+shared(units, tree) -> {what two open units both need: [(id, id)]}, for units that no dependency puts in order.
 """
 import collections, dataclasses, datetime, pathlib, re, typing
 
@@ -24,7 +26,7 @@ APPROVED = re.compile(r'\(\s*approved\b([^()]*)\)?', re.I)
 HEADING = re.compile(r' {0,3}(#{1,6})\s+(.*?)[\s#]*$')
 NUMBERED = re.compile(r'\W*(?:s|session|sess[ãa]o|phase|fase|stage|etapa|sprint|milestone)\s*[-#]?\s*\d+\b', re.I)
 ASIDE = re.compile(r'\W*(?:decis|log\b|notes?\b|notas?\b|rules?\b|regras?\b)', re.I)
-ID = re.compile(r'\W*(U\d+)\b(?!\s*[–—-]\s*U?\d|\.\d)', re.I)
+ID = re.compile(r'[^\w(]*(U\d+)\b(?!\s*[–—-]\s*U?\d|\.\d)', re.I)
 BAD = re.compile(r'\s*(?:[-*+]|\d+[.)])\s+(?:\[([^\[\]]{0,10})\](?!\()\s*(\W*U\d+\b.*)|(U\d+)\s*\[([^\[\]]?)\]\s*(.*\|.*))$', re.I)
 FIELD = re.compile(r'(?<!\|)\|\s*([^\W\d][\w-]+)\s*:(?!//)')
 
@@ -65,6 +67,7 @@ class Plan:
     title: str
     sessions: list
     open_fence: int = 0  # line of a code block that never closes; it is read as plain text
+    hidden: list = dataclasses.field(default_factory=list)  # (line, id) of units found only inside code blocks
 
     @property
     def units(self): return [u for s in self.sessions for u in s.units]
@@ -74,12 +77,33 @@ def decode(raw):
     return re.sub('\r\n?', '\n', raw.decode('utf-8-sig', 'replace'))
 
 
+def every_mark(s):
+    out = []; line = 1; at = 0
+    for m in BOX.finditer(s):
+        line += s.count('\n', at, m.start(2)); at = m.start(2); out.append((line, m[2].lower(), ((m[1] or '').strip() + ' ' + m[3]).strip()))
+    return out
+
+
+def skipped(s, found=None):
+    """Numbers of the lines in code blocks that do not count: all of them or, in a plan with no unit outside the blocks (an older
+    format, whose boxes were always listed wherever they are), only the lines of example units."""
+    code = {i + 1 for i in fences(s.split('\n'))[0]} if '```' in s or '~~~' in s else set()
+    if not code: return code
+    ids = {n for n, _, x in (every_mark(s) if found is None else found) if uid(x)}
+    return code if ids - code else code & ids
+
+
+def marks(s):
+    """(line, mark, text from the id on) of every box that counts."""
+    found = every_mark(s); skip = skipped(s, found); return [f for f in found if f[0] not in skip]
+
+
 def boxes(s):
-    return [(m.lower(), (u.strip() + ' ' + x).strip()) for u, m, x in BOX.findall(s)]
+    return [(m, x) for _, m, x in marks(s)]
 
 
 def uid(x):
-    return (re.match(r'\W*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
+    return (re.match(r'[^\w(]*(U\d+)\b', x, re.I) or ['', ''])[1].upper()
 
 
 def declared(text, name):
@@ -94,15 +118,16 @@ def field(text, name):
     return None if v is None else [x for x in (re.sub(r'\([^()]*\)(?=\s|$)|`', '', p).strip() for p in re.split(r'[,;](?![^{}]*\})', v)) if x and x.lower() not in ('none', '-')]
 
 
-def paths(text, tree):
-    """The unit's files, relative to the tree and in lower case (Windows and macOS ignore case)."""
+def paths(text, tree, fold=True):
+    """The unit's files, relative to the tree and in lower case (Windows and macOS ignore case) unless fold is False."""
     raw = field(text, 'files?')
     if raw is None: return None
     out = []
     for p in raw:
         for q in [p] if ' ' not in p or (tree / p).exists() else p.split():
-            q = q.replace('\\', '/').lower(); root = tree.as_posix().lower() + '/'
-            out.append(re.sub(r'^(\./)+', '', q[len(root):] if q.startswith(root) else q).strip('/') or '.')
+            q = q.replace('\\', '/'); root = tree.as_posix() + '/'
+            if fold: q = q.lower()
+            out.append(re.sub(r'^(\./)+', '', q[len(root):] if q.lower().startswith(root.lower()) else q).strip('/') or '.')
     return out
 
 
@@ -131,14 +156,17 @@ def dependencies(value):
         bare = re.sub(r'\([^()]*\)', ' ', value)
         if bare == value: break
         value = bare
-    ids = []
+    ids = []; value = re.sub(r'`\s*(U\d+)\s*`', r'\1', value.split('(')[0], flags=re.I); far = []
+    def other(m): far.append(m[0].strip()); return ' '
+    # `other_plan` U8, or U8 of `other_plan`: a unit of another plan, never the one with that number here
+    value = re.sub(r'\bU\d+\s+(?:of|from|de|do|da)\s+`[^`]+`[^,;]*|`[^`]+`[^,;]*\bU\d+[^,;]*', other, value, flags=re.I)
     def take(m):
         a, b = m[1], m[2] or m[1]; lo, hi = sorted((int(a), int(b)))
         if hi - lo > 200: return m[0]
         ids.extend('U' + (str(i).zfill(len(a)) if a[0] == '0' else str(i)) for i in range(lo, hi + 1)); return ' '
-    rest = re.sub(r'\bU(\d{1,9})(?:\s*(?:[–—-]|\.\.)\s*U?(\d{1,9}))?\b', take, value.split('(')[0], flags=re.I)
+    rest = re.sub(r'\bU(\d{1,9})(?:\s*(?:[–—-]|\.\.)\s*U?(\d{1,9}))?\b', take, value, flags=re.I)
     unread = '' if not re.search(r'\w', re.sub(r'\b(?:none|and|e)\b', '', rest, flags=re.I)) else ' '.join(rest.split()).strip(' ,;')
-    return list(dict.fromkeys(ids)), unread
+    return list(dict.fromkeys(ids)), ', '.join([unread] * bool(unread) + far)
 
 
 def unit(line, state, text):
@@ -220,7 +248,9 @@ def parse(text):
     for n, s in enumerate(sessions, 1):
         s.n = n
         for u in s.units: u.session = n
-    return Plan(tops[0] if tops else '', sessions, 0 if unclosed is None else unclosed + 1)
+    plan = Plan(tops[0] if tops else '', sessions, 0 if unclosed is None else unclosed + 1); real = {u.id for u in plan.units}
+    plan.hidden = [(i + 1, u.id) for i in sorted(code) for u in [read_unit(i + 1, lines[i])] if u and u.id not in real]
+    return plan
 
 
 def reach(units):
@@ -255,8 +285,7 @@ def some(xs, n=6):
     return ', '.join(xs[:n]) + (f' and {len(xs) - n} more' if len(xs) > n else '')
 
 
-def together(units, tree):
-    """Open units that no dependency puts in order and that need the same thing, one line for each set of pairs."""
+def shared(units, tree):
     todo = [u for u in units.values() if u.state in (' ', '~')]; before = reach(units); pairs = collections.defaultdict(list)
     files = {u.id: paths(u.text, tree) or [] for u in todo}; uses = {u.id: resources(u.uses) for u in todo}
     for k, a in enumerate(todo):
@@ -264,19 +293,24 @@ def together(units, tree):
             if a.id in before[b.id] or b.id in before[a.id]: continue
             same = {max(p, q, key=len) for p in files[a.id] for q in files[b.id] if overlap(p, q)}
             for x in sorted(same) + ['uses ' + uses[a.id][w] for w in uses[a.id] if w in uses[b.id]]: pairs[x].append((a.id, b.id))
+    return pairs
+
+
+def together(units, tree):
+    """Open units that no dependency puts in order and that need the same thing, one line for each set of pairs."""
     lines = collections.defaultdict(list)
-    for x, ps in pairs.items(): lines[tuple(ps)].append(x)
+    for x, ps in shared(units, tree).items(): lines[tuple(ps)].append(x)
     out = []
-    for ps, shared in lines.items():
+    for ps, same in lines.items():
         ids = list(dict.fromkeys(i for p in ps for i in p)); ids.sort(key=lambda i: units[i].line)
         if len(ps) == len(ids) * (len(ids) - 1) // 2: who = some(ids, 20)
         else: who = some([f'{a} with ' + ', '.join(b for c, b in ps if c == a) for a in dict.fromkeys(a for a, _ in ps)], 8)
-        out.append((units[ids[0]].line, f'cannot run at the same time: {who} (share {some(shared, 3)})'))
+        out.append((units[ids[0]].line, f'cannot run at the same time: {who} (share {some(same, 3)})'))
     return out
 
 
-def problems(plan, tree=pathlib.Path('.')):
-    """What is wrong with a plan. Errors are what makes running it unsafe; a plan in another format has none."""
+def problems(plan, tree=pathlib.Path('.'), pairs=True):
+    """What is wrong with a plan. Errors are what makes running it unsafe; a plan in another format has none. pairs: also say what cannot run at the same time."""
     if not plan.units: return [(1, 'warning', 'no units such as "- [ ] U1 goal | files: ...": not in the format of /coord, nothing to check')]
     bad, warn, units = [], [], {}
     for u in plan.units:
@@ -300,6 +334,7 @@ def problems(plan, tree=pathlib.Path('.')):
     silent = [s for s in plan.sessions if s.units and s.stop is None]
     if silent: warn.append((silent[0].line, 'no Stop line in ' + some([f'session {s.n}' + (f' "{s.title[:40]}"' if s.title else '') for s in silent])))
     if plan.open_fence: warn.append((plan.open_fence, 'this code block never closes; what follows was read as plain text'))
-    shared = together(units, tree); warn += shared[:8]
-    if len(shared) > 8: warn.append((shared[8][0], f'{len(shared) - 8} more groups of units that cannot run at the same time'))
+    for n, i in plan.hidden: warn.append((n, f'{i} is only inside a code block, so it is not a unit: is an earlier block left open?'))
+    groups = together(units, tree) if pairs else []; warn += groups[:8]
+    if len(groups) > 8: warn.append((groups[8][0], f'{len(groups) - 8} more groups of units that cannot run at the same time'))
     return [(n, kind, x) for kind, found in (('error', bad), ('warning', warn)) for n, x in sorted(found)]

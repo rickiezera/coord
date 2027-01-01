@@ -4,6 +4,8 @@
   python plans.py list                    plans with open work in the repo and its worktrees
   python plans.py list <plan>             that plan, item by item
   python plans.py check <plan>            errors and warnings in the plan, with line numbers; writes nothing, exit 1 only with errors
+  python plans.py ready [plan] [--json]   what can start now, what can run together, and why each other unit cannot start; writes nothing
+  python plans.py doctor [plan] [--json]  what is inconsistent: errors, copies that differ, [~] units, stale plans; writes nothing, exit 1 only with errors
   python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
   python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
@@ -15,7 +17,7 @@ import argparse, collections, contextlib, functools, hashlib, os, pathlib, re, s
 sys.dont_write_bytecode = True  # the installer compares folders, so no __pycache__ in the installed one
 HERE = os.path.dirname(os.path.realpath(__file__))
 if sys.path[:1] != [HERE]: sys.path.insert(0, HERE)  # these modules, never a logs.py or usage.py of the user's project
-import logs, parse, usage
+import doctor, logs, parse, usage
 from parse import BOX, NEXT, STAMP, STOP, boxes, decode, field, overlap, paths, uid
 from usage import price
 
@@ -85,11 +87,11 @@ def copies(folder):
             except OSError: continue
 
 
-def scan(folder, everything=False):
-    """One row per plan, for people to read. Conflicts are looked for in every copy: see gather()."""
+def scan(folder, everything=False, only=None):
+    """One row per plan (of those in `only`, when given), for people to read. Conflicts are looked for in every copy: see gather()."""
     top = git(folder, 'rev-parse', '--show-toplevel').strip(); found = collections.defaultdict(dict)
     for n, t, s in copies(folder):
-        if s is None or not everything and not has_work(n, s): continue
+        if s is None or only is not None and n not in only or not everything and not has_work(n, s): continue
         b = boxes(s); c = collections.Counter(m for m, _ in b); nx = NEXT.search(s)
         when = top and git(t, 'log', '-1', '--format=%ct', '--', n).strip(); dirty = top and git(t, 'status', '--porcelain', '--', n).strip()
         found[n].setdefault(hashlib.md5(s.encode()).hexdigest(), []).append((int((t / n).stat().st_mtime) if dirty or not when else int(when), t.as_posix(), c, b, nx))
@@ -110,7 +112,9 @@ def show(folder, want):
     rows = scan(folder, True); hit = match(rows, want)
     if len(hit) != 1: print(f'{len(hit) or "no"} plans match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12])); return
     (when, t, c, b, nx), n, k = hit[0]; print(f'{t}/{n}\n{c["x"]} done, {c["~"]} started, {c["!"]} blocked, {c[" "]} open'); head = None; shown = 0
-    for l in (pathlib.Path(t) / n).read_text(encoding='utf-8-sig', errors='replace').splitlines():
+    s = read_plan(pathlib.Path(t) / n); skip = parse.skipped(s)
+    for i, l in enumerate(s.split('\n'), 1):
+        if i in skip: continue
         if l.startswith('#'): head = l.lstrip('# ').strip(); continue
         m = BOX.match(l); stop = STOP.match(l)
         if not (m or stop) or shown >= 80: continue
@@ -161,6 +165,19 @@ def same_mark(n, x):
     return n, uid(x) or line, (m[1].lower(), ' '.join(m[2].replace('T', ' ').split())) if m else line
 
 
+def last_commit(tree, names):
+    """(name, text) of these files as last committed in the tree, with one call to Git; those not in the commit are left out."""
+    names = [n for n in names if '\n' not in n]
+    try: out = subprocess.run(['git', '-C', str(tree), 'cat-file', '--batch'], input=''.join(f'HEAD:{n}\n' for n in names).encode(), capture_output=True).stdout
+    except FileNotFoundError: return
+    at = 0
+    for n in names:
+        end = out.find(b'\n', at); head = out[at:end].split(b' ')
+        if end < 0: return
+        at = end + 1
+        if len(head) == 3 and head[1] == b'blob' and head[2].isdigit(): size = int(head[2]); yield n, decode(out[at:at + size]); at += size + 1
+
+
 def reservations(plans, here):
     """Every [~] in every copy: (key, tree it is attributed to, its line there, the line in each copy, trees).
 
@@ -171,43 +188,66 @@ def reservations(plans, here):
     for n, t, b in plans:
         for m, x in b:
             if m == '~': found[same_mark(n, x)].append((t, x))
-    committed = functools.lru_cache(None)(lambda t, n: {same_mark(n, x) for m, x in boxes(git(t, 'show', f'HEAD:{n}').lstrip('\ufeff')) if m == '~'})
+    wanted = collections.defaultdict(set)
+    for k, same in found.items():
+        for t, _ in same if len(same) > 1 else (): wanted[t].add(k[0])
+    committed = functools.lru_cache(None)(lambda t: {same_mark(n, x) for n, s in last_commit(t, sorted(wanted[t])) for m, x in boxes(s) if m == '~'})
     out = []
     for k, same in found.items():
         def rank(i):
-            t = same[i][0]; made = k not in committed(t, k[0])
+            t = same[i][0]; made = k not in committed(t)
             return made, t.name.lower() == plan_id(k[0]), made and t == here, -i
         t, x = same[max(range(len(same)), key=rank) if len(same) > 1 else 0]
         out.append((k, t, x, [y for _, y in same], [u for u, _ in same]))
     return out
 
 
+def snapshot(folder):
+    """(is it a Git repository, root of the current tree, every copy of every plan as (name, tree, text or None))."""
+    top = git(folder, 'rev-parse', '--show-toplevel').strip(); return bool(top), pathlib.Path(top or folder).resolve(), [(n, t.resolve(), s) for n, t, s in copies(folder)]
+
+
+def changes(tree):
+    """Files of the tree with changes that are not committed."""
+    dirty = []; parts = iter(git(tree, 'status', '--porcelain', '-z', '-uall').split('\0'))
+    for p in parts:
+        if p: dirty.append(p[3:])
+        if p[:1] in ('R', 'C'): dirty.append(next(parts))
+    return dirty
+
+
 def gather(folder, want, finished=False):
     """Everything a check needs, read now: all copies of all plans, their reservations and the uncommitted files."""
-    top = git(folder, 'rev-parse', '--show-toplevel').strip(); here = pathlib.Path(top or folder).resolve()
-    every = [(n, t.resolve(), s) for n, t, s in copies(folder)]; names = dict.fromkeys(n for n, _, s in every if s is not None and has_work(n, s))
+    top, here, every = snapshot(folder); names = dict.fromkeys(n for n, _, s in every if s is not None and has_work(n, s))
     rows = [(None, n) for n in names]; hit = match(rows, want) or (match([(None, n) for n in dict.fromkeys(n for n, _, _ in every)], want) if finished else [])
     if len(hit) != 1: raise SystemExit(f'{len(hit) or "no"} plans with open work match "{want}": ' + ', '.join(r[1] for r in (hit or rows)[:12]))
     n = hit[0][1]
     if not any(m == n and t == here for m, t, _ in every) and (here / n).is_file(): every.append((n, here, read_plan(here / n)))  # ignored by Git here
+    return context(top, here, every, n)
+
+
+def context(top, here, every, n):
+    """What conflicts() compares the units of plan n with, seen from the tree `here`."""
     plans = [(m, t, boxes(s)) for m, t, s in every if s is not None]
-    dirty = []; parts = iter(git(here, 'status', '--porcelain', '-z', '-uall').split('\0') if top else [])
-    for p in parts:
-        if p: dirty.append(p[3:])
-        if p[:1] in ('R', 'C'): dirty.append(next(parts))
     return types.SimpleNamespace(here=here, n=n, plans=plans, mine=next((b for m, t, b in plans if m == n and t == here), None), taken=reservations(plans, here),
-                                 dirty=dirty, unreadable=[(t / m).as_posix() for m, t, s in every if s is None])
+                                 dirty=changes(here) if top else [], unreadable=[(t / m).as_posix() for m, t, s in every if s is None])
 
 
-def judge(g, i, mark, text):
-    """What stands in the way of unit i, one line each."""
+STOPS = ('busy', 'unknown', 'no_files')  # the kinds of conflict that keep a unit from being marked
+
+
+def conflicts(g, i, mark, text):
+    """What touches unit i, as dicts: kind (see STOPS; differ, merge and changed are only for people to know), text (what clash and
+    claim print), share (the files or resources), and plan, unit, since, tree of the other unit when there is one."""
     n, here = g.n, g.here; files = paths(text, here); found = []; norm = parse.resources
-    if files is None: found.append('  no "files:" in this unit: cannot compare it')
-    found += [f'  UNKNOWN cannot read {p}' for p in g.unreadable]
+    def add(kind, line, share=(), k=None, x='', t=None):
+        stamp = STAMP.search(x); found.append(dict(kind=kind, text=line, share=list(share), plan=k and k[0], unit=k and uid(x), since=stamp and stamp[2], tree=t and t.as_posix()))
+    if files is None: add('no_files', 'no "files:" in this unit: cannot compare it')
+    for p in g.unreadable: add('unknown', f'UNKNOWN cannot read {p}', [p])
     closed = lambda name, unit: [(m, t) for p, t, b in g.plans if p == name for m, x in b if unit and uid(x) == unit and m in 'x!']
     say = lambda marks: ', '.join(f'[{m}] in {t.as_posix()}' for m, t in marks)
     apart = [(m, t) for m, t in closed(n, i) if t != here]
-    if apart and mark in ' ~': found.append(f'  copies of the plan differ on {i}: ' + say([(mark, here)] + apart))
+    if apart and mark in ' ~': add('differ', f'copies of the plan differ on {i}: ' + say([(mark, here)] + apart))
     for k, t, x, lines, trees in g.taken:
         if mark == '~' and k == same_mark(n, text): continue  # this very mark, or a copy of it
         known = [p for p in (paths(y, t) for y in lines) if p is not None]; other = [p for ps in known for p in ps]
@@ -216,13 +256,19 @@ def judge(g, i, mark, text):
         who = brief(k[0], x); turn = 'your mark is first' if mark == '~' and order(n, text, here) < order(k[0], x, t) else 'their mark is first'
         note = '' if t == here else f'  [other worktree: {t.as_posix()}]' + ('  [the same mark is also in this folder]' if here in trees else '')
         done = closed(k[0], k[1]); note += f'  [copies of the plan differ: {say([("~", t)] + done)}]' if done else ''
-        if k[:2] == (n, i): found.append(f'  BUSY same unit: {who}  [{turn}]{note}'); continue
-        if shared: found.append(f'  BUSY uses {", ".join(shared)}: {who}  [{turn}]{note}')
-        if both: found.append(f'  BUSY files {", ".join(both[:6])}: {who}  [{turn}]{note}' if t == here else f'  MERGE files {", ".join(both[:6])}: {who}{note}')
-        if not known and t == here: found.append(f'  UNKNOWN started without "files:": {who}{note}')
+        if k[:2] == (n, i): add('busy', f'BUSY same unit: {who}  [{turn}]{note}', (), k, x, t); continue
+        if shared: add('busy', f'BUSY uses {", ".join(shared)}: {who}  [{turn}]{note}', shared, k, x, t)
+        if both and t == here: add('busy', f'BUSY files {", ".join(both[:6])}: {who}  [{turn}]{note}', both, k, x, t)
+        elif both: add('merge', f'MERGE files {", ".join(both[:6])}: {who}{note}', both, k, x, t)
+        if not known and t == here: add('unknown', f'UNKNOWN started without "files:": {who}{note}', (), k, x, t)
     changed = [p for p in g.dirty if p != n and any(overlap(p.lower(), q) for q in files or [])]
-    if changed: found.append(f'  CHANGED not committed: {", ".join(changed[:8])}' + (f' and {len(changed) - 8} more' if len(changed) > 8 else ''))
+    if changed: add('changed', f'CHANGED not committed: {", ".join(changed[:8])}' + (f' and {len(changed) - 8} more' if len(changed) > 8 else ''), changed)
     return found
+
+
+def judge(g, i, mark, text):
+    """What stands in the way of unit i, one line each."""
+    return ['  ' + c['text'] for c in conflicts(g, i, mark, text)]
 
 
 def clash(folder, want, ids):
@@ -261,8 +307,9 @@ def lock(folder, wait=30):
 
 def put_mark(path, i, text, stamp):
     """Turn the [ ] of unit i into [~] with its stamp; every other byte stays. Raises OSError, with the plan untouched, when it cannot."""
-    path = path.resolve(); old = read(path); parts = re.split(rb'(\r\n|\r|\n)', old); moved = OSError('the plan changed during the check; run it again')
+    path = path.resolve(); old = read(path); parts = re.split(rb'(\r\n|\r|\n)', old); skip = parse.skipped(decode(old)); moved = OSError('the plan changed during the check; run it again')
     for k in range(0, len(parts), 2):
+        if k // 2 + 1 in skip: continue
         s = parts[k].decode('utf-8', 'surrogateescape'); bom = '\ufeff' if k == 0 and s.startswith('\ufeff') else ''; s = s[len(bom):]; m = BOX.match(s)
         if m and uid(((m[1] or '').strip() + ' ' + m[3]).strip()) == i: break
     else: raise moved
@@ -297,7 +344,7 @@ def claim(folder, want, ids):
             elif mark == '~': why = f'already started: {brief(g.n, text)}. Another chat may be on it, or it was interrupted: the user decides. To release it, put it back to [ ]'
             elif mark != ' ': why = ('already done' if mark == 'x' else 'blocked') + f' [{mark}]: {brief(g.n, text)}. To redo it, put it back to [ ]'
             else:
-                found = judge(g, i, mark, text); why = 'something blocks it' if any(re.match(r'  (BUSY|UNKNOWN|no "files:")', l) for l in found) else ''
+                met = conflicts(g, i, mark, text); found = ['  ' + c['text'] for c in met]; why = 'something blocks it' if any(c['kind'] in STOPS for c in met) else ''
                 if not why:
                     stamp = f'(base {git(g.here, "rev-parse", "--short", "HEAD").strip() or "none"}, {time.strftime("%Y-%m-%d %H:%M:%S")})'
                     try: new = put_mark(plan, i, text, stamp); g.taken.append((same_mark(g.n, new), g.here, new, [new], [g.here]))
@@ -322,7 +369,7 @@ def commands(sub):
 def main(argv):
     style = dict(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p = argparse.ArgumentParser(**style); sub = p.add_subparsers(dest='cmd', required=True, parser_class=functools.partial(argparse.ArgumentParser, **style))
-    for register in (commands, logs.commands, usage.commands): register(sub)
+    for register in (commands, doctor.commands, logs.commands, usage.commands): register(sub)
     i = 0  # options written before the command move to just after it, where its subparser reads them
     while i < len(argv) and argv[i].startswith('--') and argv[i] != '--' and not '--help'.startswith(argv[i]): i += 1 if '=' in argv[i] else 2
     if 0 < i < len(argv): argv = [argv[i], *argv[:i], *argv[i + 1:]]

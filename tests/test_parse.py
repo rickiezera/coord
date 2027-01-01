@@ -41,6 +41,15 @@ class Parse(unittest.TestCase):
         p = parse.parse('- [x] U1 a\n  - done: ok\n\n    more\n  - [ ] sub\n- [ ] U2 b\ntext\n  not below\n')
         self.assertEqual([u.below for u in p.units], [[(2, '  - done: ok'), (4, '    more'), (5, '  - [ ] sub')], []])
 
+    def test_units_of_other_plans_are_not_ours(self):
+        for text, ids, unread in (('U4, `race_vfx` U5 and U7, `race_sfx` U5', ['U4'], '`race_vfx` U5 and U7, `race_sfx` U5'), ('S1 approved, `kart` U8 in `main`', [], 'S1 approved, `kart` U8 in `main`'),
+                                  ('U3 of `other`, U2', ['U2'], 'U3 of `other`'), ('`U1`, `U2`', ['U1', 'U2'], ''), ('U4 in `main`', ['U4'], None)):
+            got = parse.dependencies(text); self.assertEqual(got[0], ids, text)
+            if unread is not None: self.assertEqual(got[1].strip(' `,'), unread.strip(' `,'), text)
+
+    def test_id_in_parentheses_is_a_mention(self):
+        self.assertEqual(parse.uid('(U7) Bell follows'), ''); self.assertEqual(parse.uid('**U7** Bell'), 'U7'); self.assertEqual([u.id for u in parse.parse('# p\n- [x] U7 a\n- [x] (U7) b\n').units], ['U7'])
+
     def test_after(self):
         for text, want in (('none', []), ('U1', ['U1']), ('u1, U2', ['U1', 'U2']), ('U2-U4', ['U2', 'U3', 'U4']), ('U2–4', ['U2', 'U3', 'U4']), ('U4-U3, U3', ['U3', 'U4']),
                            ('U1 (the (real) API, not U9), U2 (x)', ['U1', 'U2']), ('U1 and U3', ['U1', 'U3']), ('-', []), ('none (U7 later)', [])):
