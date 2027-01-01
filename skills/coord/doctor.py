@@ -20,11 +20,12 @@ ready --json: format, command, plan, tree, old_format, loose_items, errors, in_p
 doctor --json: format, command, plans: [{plan, tree, units, open, old_format}], counts: {error, warning, info}, findings
   findings              [{severity, code, plan, tree, line, unit, message, next, details}]; line, unit, next and details may be null. Codes:
                         structure, format, copies_differ, started, started_twice, in_conflict, unreadable, unchanged, only_loose_items,
-                        missing_files, unknown_base, missing_tree
+                        missing_files, unknown_base, missing_tree, evidence_stale, evidence_failed (an [x] unit whose recorded test no
+                        longer holds or failed), no_evidence (info: [x] units without one, in a plan that records them)
 """
 import collections, datetime, functools, json, os, pathlib, re, subprocess, time
 
-import parse, plans
+import evidence, parse, plans
 
 FORMAT = 1
 STALE_DAYS = 14   # open work, no change in the plan for this long and newer commits in the repository
@@ -256,7 +257,7 @@ def doctor(folder, want):
     if want is None: names = [n for n in dict.fromkeys(n for n, _, _ in every) if any(m == n and s is not None and plans.has_work(n, s) for m, _, s in every)]; home = home_of(folder, here, every, names)
     else: n, t = choose(folder, want, here, every); names = [n]; home = {n: t}
     parsed = {(n, t): parse.parse(s) for n, t, s in every if s is not None and n in home}; text = {(n, t): s for n, t, s in every}
-    main = {n: parsed[n, home[n]] for n in names}; rows = []; changes = functools.lru_cache(None)(lambda t: plans.changes(t) if top else [])
+    main = {n: parsed[n, home[n]] for n in names}; rows = []; trees = functools.lru_cache(None)(lambda t: evidence.Tree(t, top)); changes = functools.lru_cache(None)(lambda t: plans.changes(t) if top else [])
     def add(severity, code, message, plan=None, tree=None, line=None, unit=None, next=None, details=None):
         found.append(dict(severity=severity, code=code, plan=plan, tree=tree and tree.as_posix(), line=line, unit=unit, message=message, next=next, details=details))
 
@@ -286,6 +287,7 @@ def doctor(folder, want):
             else: add('info', 'copies_differ', f'the {len(copies)} copies differ in text, ' + ('not in units' if not old else 'and the older format does not say in which units') + ': ' + more([t.as_posix() for t in copies], 4), n, tree)
 
         if old: continue
+        proofs(add, n, tree, plan, trees)
         missing = {u.line: [p for p in listed(u, tree) if not any((t / p).exists() for t in copies)] for u in plan.units}
         gone = deleted(tree, {p for u in todo for p in missing[u.line]}) if top else set()
         for what, severity, us in (('open', 'warning', todo), ('done', 'info', [u for u in plan.units if u.state == 'x'])):
@@ -301,6 +303,18 @@ def doctor(folder, want):
     started(add, every, here, home, changes, lost)
     rank = ('error', 'warning', 'info'); found.sort(key=lambda f: (rank.index(f['severity']), f['plan'] or '', f['line'] or 0))
     return dict(format=FORMAT, command='doctor', plans=rows, counts={k: sum(f['severity'] == k for f in found) for k in rank}, findings=found)
+
+
+def proofs(add, n, tree, plan, trees):
+    done = [u for u in plan.units if u.state == 'x']; recorded = {u.id for u in plan.units if evidence.recorded(u)}
+    if not recorded: return
+    units = {u.id: u for u in reversed(plan.units)}; bare = []
+    for u in done:
+        if u.id not in recorded: bare.append(u); continue
+        v = evidence.judge(trees(tree), n, units, u)
+        if v['status'] != 'valid': add('warning', 'evidence_' + v['status'], f'{u.id} is [x] but its evidence ' + ('is stale: ' if v['status'] == 'stale' else 'is a failure: ') + v['why'], n, tree, u.line, u.id,
+                                       f'verify {n} {u.id}', dict(record=v['record'], changed=v['changed']))
+    if bare: add('info', 'no_evidence', f'{count(len(bare), "[x] unit")} without evidence: ' + more([u.id for u in bare], 12), n, tree, bare[0].line)
 
 
 def stale(add, home, main, text, parsed, here, changes):

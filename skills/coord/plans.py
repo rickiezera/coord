@@ -1,4 +1,5 @@
-"""Support for /coord. Standard library only; the only command that writes in the project is claim, and only the unit's mark in the plan.
+"""Support for /coord. Standard library only; the commands that write in the project are claim (the unit's mark in the plan) and verify (the
+unit's evidence line in the plan; the command it runs does whatever it does).
 
   python plans.py help                    the commands of /coord
   python plans.py list                    plans with open work in the repo and its worktrees
@@ -8,6 +9,8 @@
   python plans.py doctor [plan] [--json]  what is inconsistent: errors, copies that differ, [~] units, stale plans; writes nothing, exit 1 only with errors
   python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
   python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
+  python plans.py verify <plan> u3 [--cmd "command"] [--tail 5]   runs the test and records the result under the unit; exit code of the command
+  python plans.py evidence [plan] [u3 ...] [--json]   per unit: valid, stale, failed or none; writes nothing
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
   python plans.py cost [session-id]       tokens used by a session and its agents (default: this session)
   python plans.py cost --days 7 [--project text]   sessions that used /coord against those that did not (Claude Code only)
@@ -17,7 +20,7 @@ import argparse, collections, contextlib, functools, hashlib, os, pathlib, re, s
 sys.dont_write_bytecode = True  # the installer compares folders, so no __pycache__ in the installed one
 HERE = os.path.dirname(os.path.realpath(__file__))
 if sys.path[:1] != [HERE]: sys.path.insert(0, HERE)  # these modules, never a logs.py or usage.py of the user's project
-import doctor, logs, parse, usage
+import doctor, evidence, logs, parse, usage
 from parse import BOX, NEXT, STAMP, STOP, boxes, decode, field, overlap, paths, uid
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -281,14 +284,14 @@ def clash(folder, want, ids):
 
 
 @contextlib.contextmanager
-def lock(folder, wait=30):
+def lock(folder, wait=30, undone='nothing marked'):
     """One claim at a time per repository, all worktrees included. The system frees the lock when its process dies, so none is ever
     stale; the file stays, since deleting it could let two in. It is in the temp folder because a sandbox may make .git read-only."""
     top = git(folder, 'rev-parse', '--show-toplevel').strip(); at = pathlib.Path(top or folder).resolve()
     if top: at = (at / git(at, 'rev-parse', '--git-common-dir').strip()).resolve()
     f = pathlib.Path(tempfile.gettempdir()) / f'coord_{hashlib.md5(os.path.normcase(at).encode("utf-8", "replace")).hexdigest()[:16]}.lock'
     try: o = open(f, 'a+b')
-    except OSError as e: raise SystemExit(f'nothing marked: cannot open the lock file ({e})')
+    except OSError as e: raise SystemExit(f'{undone}: cannot open the lock file ({e})')
     with o:
         end = time.monotonic() + wait
         while True:
@@ -297,16 +300,19 @@ def lock(folder, wait=30):
                 else: import fcntl; fcntl.flock(o, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if time.monotonic() > end: raise SystemExit(f'nothing marked: another claim has held {f.as_posix()} for {wait} s. Try again')
+                if time.monotonic() > end: raise SystemExit(f'{undone}: another chat has held {f.as_posix()} for {wait} s. Try again')
                 time.sleep(.05)
         try: yield
         finally:
             if os.name == 'nt': o.seek(0); msvcrt.locking(o.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+MOVED = 'the plan changed during the check; run it again'
+
+
 def put_mark(path, i, text, stamp):
     """Turn the [ ] of unit i into [~] with its stamp; every other byte stays. Raises OSError, with the plan untouched, when it cannot."""
-    path = path.resolve(); old = read(path); parts = re.split(rb'(\r\n|\r|\n)', old); skip = parse.skipped(decode(old)); moved = OSError('the plan changed during the check; run it again')
+    path = path.resolve(); old = read(path); parts = re.split(rb'(\r\n|\r|\n)', old); skip = parse.skipped(decode(old)); moved = OSError(MOVED)
     for k in range(0, len(parts), 2):
         if k // 2 + 1 in skip: continue
         s = parts[k].decode('utf-8', 'surrogateescape'); bom = '\ufeff' if k == 0 and s.startswith('\ufeff') else ''; s = s[len(bom):]; m = BOX.match(s)
@@ -316,19 +322,24 @@ def put_mark(path, i, text, stamp):
     head = '' if m[1] else re.match(r'\W*U\d+\b[*_`]*', m[3], re.I)[0]; rest = re.sub(r'^\s*\(base\s[^()]*\)', '', m[3][len(head):])  # a released unit may keep its old stamp
     gap = '' if not head and s[:m.start(3)].endswith((' ', '\t')) else ' '
     s = s[:m.start(2)] + '~' + s[m.end(2):m.start(3)] + head + gap + stamp + (rest if rest[:1] in ('', ' ', '\t', ':', '.', ',') else ' ' + rest)
-    parts[k] = (bom + s).encode('utf-8', 'surrogateescape'); tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
+    parts[k] = (bom + s).encode('utf-8', 'surrogateescape'); replace(path, old, b''.join(parts))
+    return boxes(s.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace'))[0][1]
+
+
+def replace(path, old, new):
+    """Swap the content of the (resolved) plan in one step. Raises OSError, with the plan untouched, when it is no longer `old`."""
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
     try:
-        with open(tmp, 'xb') as o: o.write(b''.join(parts)); o.flush(); os.fsync(o.fileno())
+        with open(tmp, 'xb') as o: o.write(new); o.flush(); os.fsync(o.fileno())
         if os.name != 'nt': shutil.copymode(path, tmp)
         for left in range(39, -1, -1):
-            if read(path) != old: raise moved
+            if read(path) != old: raise OSError(MOVED)
             try: os.replace(tmp, path); break
             except PermissionError:  # Windows: someone has the plan open for an instant
                 if not left: raise
                 time.sleep(.05)
     finally:
         with contextlib.suppress(FileNotFoundError): tmp.unlink()
-    return boxes(s.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace'))[0][1]
 
 
 def claim(folder, want, ids):
@@ -368,7 +379,7 @@ def commands(sub):
 def main(argv):
     style = dict(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p = argparse.ArgumentParser(**style); sub = p.add_subparsers(dest='cmd', required=True, parser_class=functools.partial(argparse.ArgumentParser, **style))
-    for register in (commands, doctor.commands, logs.commands, usage.commands): register(sub)
+    for register in (commands, doctor.commands, evidence.commands, logs.commands, usage.commands): register(sub)
     i = 0  # options written before the command move to just after it, where its subparser reads them
     while i < len(argv) and argv[i].startswith('--') and argv[i] != '--' and not '--help'.startswith(argv[i]): i += 1 if '=' in argv[i] else 2
     if 0 < i < len(argv): argv = [argv[i], *argv[:i], *argv[i + 1:]]

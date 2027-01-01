@@ -139,10 +139,14 @@ def overlap(a, b):
     if not any(wild): return inside(a, b) or inside(b, a)
     if all(wild): return inside(base(a), base(b)) or inside(base(b), base(a))
     glob_, p = (a, b) if wild[0] else (b, a)
-    turn = {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]', '{': '(?:', '}': ')', ',': '|'}
-    rx = ''.join(turn.get(t) or re.escape(t) for t in re.findall(r'\*\*/|\*\*|.', glob_))
-    try: return inside(base(glob_), p) or bool(re.fullmatch(rx + '(?:/.*)?', p))
+    try: return inside(base(glob_), p) or bool(pattern(glob_).fullmatch(p))
     except re.error: return True
+
+
+def pattern(glob_):
+    """The regex of a `files:` pattern: a path it names, or anything inside it. re.error when it cannot be read."""
+    turn = {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]', '{': '(?:', '}': ')', ',': '|'}
+    return re.compile(''.join(turn.get(t) or re.escape(t) for t in re.findall(r'\*\*/|\*\*|.', glob_)) + '(?:/.*)?')
 
 
 def resources(xs):
