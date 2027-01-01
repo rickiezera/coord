@@ -5,7 +5,7 @@ python summarize.py runs.csv
 """
 import csv, json, statistics, sys
 
-NAMES = {'A': 'A plain chat', 'B': 'B coord v1.1.0', 'C': 'C coord v2'}
+NAMES = {'A': 'A plain chat', 'B': 'B coord v1.1.0', 'C': 'C coord v1.2.0'}
 COLUMNS = ('task condition rep features approved_first approved_final suite_passes plan_written total_tokens new_input cache_read cache_write output '
            'main_peak agent_peak agents calls agent_tokens plan_tokens run_tokens work_tokens rework_tokens rework_round timeouts failed_sessions wall_seconds models').split()
 

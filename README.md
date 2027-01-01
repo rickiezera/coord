@@ -57,7 +57,7 @@ Python is still needed to run the skill.
 
 ## 🔄 Update
 
-From version 1:
+From an earlier version:
 
 ```sh
 git -C coord pull
@@ -163,7 +163,7 @@ Goal: customers pay by card and get a receipt | Folder: ~/shop | Read first: doc
 
 Coordinating uses tokens too, so a small task may not be worth it. Measure it on your own projects with `/coord cost`.
 
-These are expectations, not results. In a [small benchmark on Codex](docs/benchmark.md), coord used several times the tokens of one plain chat per approved feature, on tasks the chat finished without growing large, and v2 was not measurably better than v1.1.0; long chats were not tested.
+These are expectations, not results. In a [small benchmark on Codex](docs/benchmark.md), coord used several times the tokens of one plain chat per approved feature, on tasks the chat finished without growing large, and v1.2.0 was not measurably better than v1.1.0; long chats were not tested.
 
 ## 🔒 Privacy
 
@@ -199,10 +199,9 @@ For two big plans, a Git worktree for each is still the safest choice.
 
 **How well tested is it?**
 
-- The scripts have automated tests, run locally on Windows.
-- CI is set up for Linux, macOS and Windows with Python 3.9 and 3.13, but has not run for this version yet.
+- The scripts have automated tests. CI runs them on Linux, macOS and Windows, with Python 3.9 and 3.13.
 - Codex: tried live on Windows with `codex exec`. Results, known problems and what was not tried are in the [integration notes](docs/integration.md).
-- Claude Code: version 1 was used there. This version's skill text has not been tried live there.
+- Claude Code: earlier versions were used there. The skill text of v1.2.0 has not been tried live there.
 
 If something looks off, please [open an issue](https://github.com/rickiezera/coord/issues).
 
