@@ -144,7 +144,7 @@ class Commands(Base):
         self.py(PLANS, 'check', 'zzz', code=2); self.py(PLANS, 'check', code=2)
 
     def test_names_kept(self):
-        for n in ('overlap', 'price', 'boxes', 'field', 'paths', 'uid'): self.assertTrue(callable(getattr(plans, n)), n)
+        for n in ('overlap', 'boxes', 'field', 'paths', 'uid'): self.assertTrue(callable(getattr(plans, n)), n)
 
 
 if __name__ == '__main__':

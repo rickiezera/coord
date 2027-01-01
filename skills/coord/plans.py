@@ -9,7 +9,7 @@
   python plans.py clash <plan> u3 [u4 ...]       started units of any plan, and uncommitted changes, that touch what these units touch
   python plans.py claim <plan> u3 [u4 ...]       same check, and marks [~] the units that nothing blocks; exit 1 when one was not marked
   python plans.py run "command" [--tail 5]       full output goes to a temp file; prints exit code, grouped errors and the end
-  python plans.py cost [session-id]       list-price cost of a session and its agents (default: this session; Codex: tokens)
+  python plans.py cost [session-id]       tokens used by a session and its agents (default: this session)
   python plans.py cost --days 7 [--project text]   sessions that used /coord against those that did not (Claude Code only)
 """
 import argparse, collections, contextlib, functools, hashlib, os, pathlib, re, shutil, subprocess, sys, tempfile, time, types
@@ -19,7 +19,6 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if sys.path[:1] != [HERE]: sys.path.insert(0, HERE)  # these modules, never a logs.py or usage.py of the user's project
 import doctor, logs, parse, usage
 from parse import BOX, NEXT, STAMP, STOP, boxes, decode, field, overlap, paths, uid
-from usage import price
 
 sys.stdout.reconfigure(encoding='utf-8')
 NAME = re.compile(r'(todo|plan|plano|roadmap|tasks?|tarefas?|backlog)', re.I)

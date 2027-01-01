@@ -162,7 +162,7 @@ Only if you or your project's rules allow commits. `CLAUDE.md` and `AGENTS.md` t
 Yes. Existing Markdown plans with checkboxes work, and keep their format.
 
 **What does `cost` read?**
-Session logs already on your computer. The script sends nothing anywhere. In Claude Code you get an estimate at API list prices, which is not what a subscription charges you. In Codex you get token counts, without a price.
+Session logs already on your computer. The script sends nothing anywhere. It reports tokens, in Claude Code and in Codex: new input, cache write, cache read and output, as far as the logs of each have them.
 
 **Does it run several agents at once?**
 When it saves time and is safe: the units don't depend on each other, write different files and don't compete for the same build, port or database. Up to 4 at once; otherwise, one at a time. To change that, say so in your request or in `CLAUDE.md`/`AGENTS.md`.

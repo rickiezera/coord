@@ -106,7 +106,7 @@ class Cost(Base):
         d = self.home / '.claude' / 'projects' / 'p'; (d / 'abc' / 'subagents').mkdir(parents=True)
         row = lambda i, model: json.dumps({'type': 'assistant', 'message': {'id': i, 'model': model, 'usage': {'input_tokens': 100_000, 'output_tokens': 10_000}}}) + '\n'
         (d / 'abc.jsonl').write_text(row('1', 'claude-opus-5-6') * 2); (d / 'abc' / 'subagents' / 'x.jsonl').write_text(row('2', 'claude-sonnet-5-6'))
-        self.assertIn('US$ 0.90 list price (main 0.60, agents 0.30); 1 agents', self.py(PLANS, 'cost', CLAUDE_CODE_SESSION_ID='abc'))
+        self.assertIn('220,000 tokens (main 110,000, agents 110,000); 1 agents; new input 200k, cache write 0, cache read 0, output 20k; calls 1+1', self.py(PLANS, 'cost', CLAUDE_CODE_SESSION_ID='abc'))
 
     def test_codex(self):
         d = self.home / '.codex' / 'sessions' / '2026'; d.mkdir(parents=True)
@@ -118,12 +118,6 @@ class Cost(Base):
             self.assertIn('1,520 tokens (main 1,010, agents 510); 1 agents', self.py(PLANS, 'cost', **env))
         self.assertIn('1,520 tokens', self.py(PLANS, 'cost', 'root'))
         self.py(PLANS, 'cost', code=1)
-
-    def test_prices(self):
-        for model, size, inp in (('claude-opus-5-6', 1, 4), ('claude-opus-5', 1, 5), ('claude-opus-5-20260101', 1, 5), ('claude-opus-4-8', 1, 5), ('claude-fable-5', 1, 10),
-                                 ('claude-fable-5-1', 1, 10), ('claude-fable-5-2', 1, 8), ('claude-haiku-5-5', 100_000, .1), ('claude-haiku-5-5', 100_001, .5), ('claude-haiku-4-5-20251001', 200_000, 1)):
-            self.assertAlmostEqual(plans.price(model, size)[0], inp, msg=model)
-        self.assertIsNone(plans.price('other', 1))
 
 
 class Install(Base):

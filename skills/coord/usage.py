@@ -1,39 +1,27 @@
-"""What sessions cost: the price table, and the cost command for Claude Code and Codex logs."""
+"""What sessions used, in tokens: the cost command for Claude Code and Codex logs."""
 import collections, json, os, pathlib, re, time
 
-# US$ per million: input, output, cache write 1h, cache write 5m, cache read (platform.claude.com pricing, 2026-12-31)
-# first match wins; an id without a minor version (opus-5) is the older, dearer model
-PRICE = [(re.compile(k), v) for k, v in (
-    (r'fable-5(?!-\d\b)', (10, 50, 20, 12.5, 1)), (r'fable', (8, 40, 16, 10, .2)),
-    (r'opus-(4|5(?!-\d\b))', (5, 25, 10, 6.25, .5)), (r'opus', (4, 20, 8, 5, .2)),
-    (r'sonnet-4', (3, 15, 6, 3.75, .3)), (r'sonnet-5(?!-\d\b)', (2, 10, 4, 2.5, .2)), (r'sonnet', (2, 10, 4, 2.5, .1)),
-    (r'haiku-4', (1, 5, 2, 1.25, .1)), (r'haiku', (.1, .5, .2, .125, .01)))]
-
-
-def price(model, size):
-    p = next((v for k, v in PRICE if k.search(model)), None)
-    if 'fable-5-1' in model: p = (10, 50, 20, 12.5, .25)
-    return tuple(x * 5 for x in p) if p and 'haiku' in model and 'haiku-4' not in model and size > 100_000 else p
-
-
-PRICED = '2026-12-31'
 LOGS = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or pathlib.Path.home() / '.claude') / 'projects'
 CODEX = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
 
-FORMAT = 1  # of cost --json
+FORMAT = 2  # of cost --json
 TAG = re.compile(r'coord: (\S.*?) (U\d+)(?: try (\d+))?( fix)?\s*$')
 KNOWN = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')
 CLASSES = ('input', 'cache_write', 'cache_read', 'output')
+NAMES = ('new input', 'cache write', 'cache read', 'output')
+TARGET = 150_000  # of an agent's context
 Count = collections.Counter
 
 
 def figures():
-    """What a group of logs consumed. `unpriced` holds the tokens, by model, that the US$ leaves out."""
-    return dict(agents=0, calls=0, tokens=Count(), usd=0.0, models=Count(), unpriced=Count())
+    """What a group of logs used. `peak` is the largest context of one call; the rest adds up."""
+    return dict(agents=0, calls=0, peak=0, compact=0, tokens=Count(), models=Count())
 
 
 def add(a, b):
-    for k, v in b.items(): a[k] = a[k] + v if not isinstance(v, Count) else Count({x: a[k][x] + v[x] for x in {*a[k], *v}})
+    for k, v in b.items():
+        if isinstance(v, Count): a[k].update(v)
+        else: a[k] = max(a[k], v) if k == 'peak' else a[k] + v
     return a
 
 
@@ -108,7 +96,7 @@ def agents_of(main):
 
 def read(f, warn, seen=None, main=False):
     """One Claude log. A message is written several times; only its largest usage counts. `seen`: messages counted in another log."""
-    out = dict(fig=figures(), kinds=Count(), peak=0, compact=0, coord=False, copied=False); use = {}; cuts = set(); blind = 0
+    out = dict(fig=figures(), coord=False, copied=False); use = {}; cuts = set(); blind = 0
     with open(f, 'rb') as o:
         for l in o:
             if main and b'<command-name>/coord' in l and b'"user"' in l: out['coord'] = True
@@ -133,41 +121,43 @@ def read(f, warn, seen=None, main=False):
     if not use: warn['log files have no usage recognised'] += 1
     if seen is not None:
         n = len(use); use = {i: x for i, x in use.items() if i not in seen}; seen.update(use); out['copied'] = n > 0 and not use
-    out['compact'] = len(cuts); fig = out['fig']
+    fig = out['fig']; fig['compact'] = len(cuts)
     for model, u in use.values():
-        inp, w, hit, o = (u[k] for k in KNOWN); size = inp + w + hit; p = price(model, size)
-        if not size + o and not p: continue  # <synthetic> and the like
-        fig['calls'] += 1; fig['models'][model] += 1; fig['tokens'].update(dict(zip(CLASSES, (inp, w, hit, o)))); out['peak'] = max(out['peak'], size)
-        if not p: fig['unpriced'][model] += size + o; warn[f'calls of {model} have no known price: tokens counted, US$ incomplete'] += 1; continue
-        if not re.search(r'(fable|opus|sonnet|haiku)-[45]\b', model): warn[f'calls of {model} are priced as the newest known model of its family'] += 1
-        w5 = (u.get('cache_creation') or {}).get('ephemeral_5m_input_tokens') or 0 if isinstance(u.get('cache_creation'), (dict, type(None))) else 0
-        v = dict(input=inp * p[0], output=o * p[1], write=(w - w5) * p[2] + w5 * p[3], read=hit * p[4])
-        for k, x in v.items(): out['kinds'][k] += x / 1e6
-        fig['usd'] += sum(v.values()) / 1e6
+        inp, w, hit, o = (u[k] for k in KNOWN); size = inp + w + hit
+        if not size + o and model.startswith('<'): continue  # <synthetic> and the like
+        fig['calls'] += 1; fig['models'][model] += 1; fig['tokens'].update(dict(zip(CLASSES, (inp, w, hit, o)))); fig['peak'] = max(fig['peak'], size)
     return out
 
 
 def measure(main, seen=None):
     """One session with its agents."""
-    main = pathlib.Path(main); out = dict(warn=Count(), subs=[], kinds=Count(), agent_peak=0)
+    main = pathlib.Path(main); out = dict(warn=Count(), subs=[])
     if main.exists(): m = read(main, out['warn'], seen, True)
-    else: m = dict(fig=figures(), kinds={}, peak=0, compact=0, coord=False); out['warn']['sessions have agents but no main log'] += 1
-    out.update(main=m['fig'], peak=m['peak'], compact=m['compact'], coord=m['coord']); out['kinds'].update(m['kinds'])
+    else: m = dict(fig=figures(), coord=False); out['warn']['sessions have agents but no main log'] += 1
+    out.update(main=m['fig'], coord=m['coord'])
     for f in agents_of(main):
         try: r = read(f, out['warn'], seen)
         except OSError: out['warn']['agent logs could not be read'] += 1; continue
         if r['copied']: continue
-        r['fig']['agents'] = 1; out['subs'].append((f, r['fig'])); out['kinds'].update(r['kinds'])
-        out['agent_peak'] = max(out['agent_peak'], r['peak']); out['compact'] += r['compact']
+        r['fig']['agents'] = 1; out['subs'].append((f, r['fig']))
     out['agents'] = total(x for _, x in out['subs']); out['all'] = total((out['main'], out['agents']))
     return out
 
 
-def line(m):
-    a, b, t = m['main'], m['agents'], m['all']; usd = t['usd'] or 1e-9
-    return (f"US$ {t['usd']:.2f} list price (main {a['usd']:.2f}, agents {b['usd']:.2f}); {b['agents']} agents; calls {a['calls']}+{b['calls']}; "
-            f"peak main {m['peak'] / 1e3:.0f}k, agent {m['agent_peak'] / 1e3:.0f}k; compactions {m['compact']}; " + ', '.join(f'{k} {v / usd:.0%}' for k, v in m['kinds'].most_common())
-            + (f"; US$ INCOMPLETE, no price for {', '.join(sorted(t['unpriced']))}" if t['unpriced'] else ''))
+def short(n): return f'{n / 1e6:.1f}M' if n >= 999_500 else f'{n / 1e3:.0f}k' if n >= 1000 else str(n)
+
+
+def classes(t, skip=()): return ', '.join(f'{n} {short(t[k])}' for k, n in zip(CLASSES, NAMES) if k not in skip)
+
+
+def over(peak): return f' (over {short(TARGET)})' if peak > TARGET else ''
+
+
+def line(main, agents, codex=False):
+    t = total((main, agents)); n = lambda f: sum(f['tokens'].values())
+    skip = ('cache_write',) if codex and not t['tokens']['cache_write'] else ()  # Codex logs have no such figure
+    return (f"{n(t):,} tokens (main {n(main):,}, agents {n(agents):,}); {agents['agents']} agents; {classes(t['tokens'], skip)}; "
+            f"calls {main['calls']}+{agents['calls']}; peak context main {short(main['peak'])}, agents {short(agents['peak'])}{over(agents['peak'])}; compactions {t['compact']}")
 
 
 def codex_index(warn):
@@ -182,24 +172,29 @@ def codex_index(warn):
 
 
 def codex_read(f, warn):
-    """One Codex chat; its counter is cumulative."""
+    """One Codex chat; its counter is cumulative, and each step up is a call."""
     out = figures(); best = {}; last = 0
-    for j in rows(f, b'"token_count"', b'"turn_context"'):
+    for j in rows(f, b'"token_count"', b'"turn_context"', b'"compacted"'):
         if j is None: warn['log lines are not JSON objects'] += 1; continue
+        if j.get('type') == 'compacted': out['compact'] += 1; continue
         p = j.get('payload')
         if not isinstance(p, dict): continue
         if j.get('type') == 'turn_context': out['models'][str(p.get('model') or 'unnamed model')] += 1; continue
         if p.get('type') != 'token_count' or not p.get('info'): continue
-        u = p['info'].get('total_token_usage') if isinstance(p['info'], dict) else None
+        info = p['info'] if isinstance(p['info'], dict) else {}; u = info.get('total_token_usage')
         if not isinstance(u, dict) or not isinstance(u.get('total_tokens'), int): warn['Codex token counts are in an unknown format, not counted'] += 1; continue
         n = u['total_tokens']
         if n < last: warn['Codex counters went backwards: the largest value is used, the total may be low'] += 1
-        last = n
+        out['calls'] += n > last; last = n
         if n >= best.get('total_tokens', 0): best = u
+        one = info.get('last_token_usage'); size = one.get('input_tokens') if isinstance(one, dict) else None
+        if isinstance(size, int): out['peak'] = max(out['peak'], size)
     if not best: warn['Codex chats have no token count'] += 1
     g = lambda k: best.get(k) if isinstance(best.get(k), int) else 0
     hit, w = g('cached_input_tokens'), g('cache_write_input_tokens')
-    out['tokens'].update(dict(zip(CLASSES, (max(g('input_tokens') - hit - w, 0), w, hit, g('output_tokens'))))); out['unpriced']['Codex'] = g('total_tokens')
+    out['tokens'].update(dict(zip(CLASSES, (max(g('input_tokens') - hit - w, 0), w, hit, g('output_tokens')))))
+    odd = abs(g('total_tokens') - sum(out['tokens'].values()))
+    if odd: warn['tokens differ between a Codex total and its classes: the classes are counted'] += odd
     return out
 
 
@@ -212,12 +207,6 @@ def codex_chat(root, metas, warn):
         if i == root: main = fig
         else: fig['agents'] = 1; subs.append((f, fig))
     return main, subs
-
-
-def codex_line(main, subs):
-    n = lambda f: f['unpriced']['Codex']; a = total(x for _, x in subs); t = total((main, a))['tokens']; inp = t['input'] + t['cache_write'] + t['cache_read']; hit = t['cache_read']
-    return (f"{n(main) + n(a):,} tokens (main {n(main):,}, agents {n(a):,}); {len(subs)} agents; "
-            f"input {inp:,} of which {hit:,} cached ({hit / (inp or 1):.0%}); output {t['output']:,}. Tokens only: no price is computed for Codex")
 
 
 def entries(source, session, subs, units):
@@ -236,8 +225,7 @@ def report(scope, coordinator, agents, warn):
         return dict(more, basis='estimated' if any(e['basis'] == 'estimated' for e in es) else 'measured', **public(total(e['fig'] for e in es)))
     def public(f):
         t = {k: f['tokens'][k] for k in CLASSES}; t['total'] = sum(t.values())
-        return dict(agents=f['agents'], claude_calls=f['calls'], tokens=t, usd=round(f['usd'], 6) if f['calls'] else None, usd_complete=not f['unpriced'],
-                    unpriced_tokens=dict(f['unpriced']), models=sorted(f['models']))
+        return dict(agents=f['agents'], calls=f['calls'], tokens=t, peak_context=f['peak'], compactions=f['compact'], models=sorted(f['models']))
     by = collections.defaultdict(list)
     for e in agents:
         if e['unit']: by[e['plan'] or '', e['unit']].append(e)
@@ -249,36 +237,36 @@ def report(scope, coordinator, agents, warn):
         units.append(group(es, plan=plan or None, unit=unit, tries=[group(x, attempt=n or None, fix=fix, executors=[group([e], id=e['id'], source=e['source'], session=e['session']) for e in x])
                                                                    for (n, fix), x in sorted(tries.items(), key=lambda t: (t[0][0] or 1e9, t[0][1]))]))
     again = [e for e in agents if e['unit'] and (e['fix'] or e['attempt'] != 1)]; rest = [e for e in agents if not e['unit']]
-    return dict(format=FORMAT, scope=scope, prices_date=PRICED, total=dict(basis='measured', **public(total([coordinator, *(e['fig'] for e in agents)]))),
+    return dict(format=FORMAT, scope=scope, total=dict(basis='measured', **public(total([coordinator, *(e['fig'] for e in agents)]))),
                 coordinator=dict(basis='measured', **public(coordinator)), units=units, rework=group(again), unattributed=group(rest), warnings=warnings(warn))
 
 
 def warnings(warn): return [f'{n} {k}' for k, n in sorted(warn.items())]
 
 
-def short(n): return f'{n / 1e6:.1f}M' if n >= 999_500 else f'{n / 1e3:.0f}k' if n >= 1000 else str(n)
+def compact(t): return '/'.join(short(t[k]) for k in CLASSES)
 
 
-def spent(g):
-    usd = '' if g['usd'] is None else f", US$ {g['usd']:.2f}" + ('' if g['usd_complete'] else '+')
-    return f"{short(g['tokens']['total'])} tokens{usd}"
+def spent(g): return f"{short(g['tokens']['total'])} tokens ({compact(g['tokens'])})"
+
+
+def peak(g): return short(g['peak_context']) + ('!' if g['peak_context'] > TARGET else '')
 
 
 def details(d):
     """The lines after the summary; short, since an agent pays to read them."""
-    us, many = d['units'], len({u['plan'] for u in d['units']}) > 1; out = []; groups = [d['coordinator'], d['unattributed'], *us]
+    us, many = d['units'], len({u['plan'] for u in d['units']}) > 1; out = []
     if us:
-        out.append(f'unit | tries | agents | tokens | US$ (Claude list prices of {PRICED}) | models')
+        out.append('unit | tries | agents | tokens | new input/cache write/cache read/output | peak context | models')
         for u in us:
             name = (f"{u['plan'] or '?'} " if many else '') + u['unit'] + ('~' if u['basis'] == 'estimated' else '')
             tries = '+'.join((str(t['attempt'] or '') + (' fix' if t['fix'] else '')).strip() for t in u['tries'])
-            usd = '-' if u['usd'] is None else f"{u['usd']:.2f}" + ('' if u['usd_complete'] else '+')
-            out.append(f"{name} | {tries} | {u['agents']} | {short(u['tokens']['total'])} | {usd} | {', '.join(m.replace('claude-', '') for m in u['models'])}")
+            out.append(f"{name} | {tries} | {u['agents']} | {short(u['tokens']['total'])} | {compact(u['tokens'])} | {peak(u)} | {', '.join(m.replace('claude-', '') for m in u['models'])}")
         r = d['rework']; out.append('rework (after the first try): ' + (f"{r['agents']} agents, {spent(r)}" + (' (estimated)' if r['basis'] == 'estimated' else '') if r['agents'] else 'none recorded'))
     if d['unattributed']['agents']: out.append(f"unattributed: {d['unattributed']['agents']} agents, {spent(d['unattributed'])}")
     out.append(f"coordinator: {spent(d['coordinator'])} (measured, whole chat; not split per unit)")
     if any(u['basis'] == 'estimated' for u in us): out.append("~ estimated: the unit comes from the agent's description, not from a `coord:` line in its brief; the tokens are measured")
-    if any(g['usd'] is not None and not g['usd_complete'] for g in groups): out.append('+ incomplete: some tokens have no price')
+    if any(u['peak_context'] > TARGET for u in us): out.append(f'! an agent went over the {short(TARGET)} context target')
     return out
 
 
@@ -291,12 +279,12 @@ def one_codex(sid, a):
     warn = Count(); metas = codex_index(warn); root = next((r for i, (r, *_) in metas.items() if i.startswith(sid)), None)
     if not root: return False
     main, subs = codex_chat(root, metas, warn); es = entries('codex', root, subs, {f: codex_unit(f) for f, _ in subs})
-    show(report(dict(source='codex', session=root), main, es, warn), codex_line(main, subs), a, any(e['unit'] for e in es)); return True
+    show(report(dict(source='codex', session=root), main, es, warn), line(main, total(x for _, x in subs), True), a, any(e['unit'] for e in es)); return True
 
 
 def one_claude(f, a):
     m = measure(f); es = entries('claude', f.stem, m['subs'], {x: claude_unit(x) for x, _ in m['subs']})
-    show(report(dict(source='claude', session=f.stem), m['main'], es, m['warn']), line(m), a, m['coord'] or any(e['unit'] for e in es))
+    show(report(dict(source='claude', session=f.stem), m['main'], es, m['warn']), line(m['main'], m['agents']), a, m['coord'] or any(e['unit'] for e in es))
 
 
 def folder_name(path): return re.sub(r'[^A-Za-z0-9]', '-', path)
@@ -346,7 +334,7 @@ def plan_cost(a):
     if not chats: raise SystemExit(f'no agent of a plan matching "{a.plan}" in the logs')
     if len(places) > 1: warn['project folders have this plan name; if they are different plans, use --project'] += len(places)
     d = report(dict(source='all', plan=name, chats=dict(chats)), main, es, warn)
-    show(d, f"plan {name}: {spent(d['total'])}; chats: {', '.join(f'{n} {k}' for k, n in chats.items())}", a)
+    show(d, f"plan {name}: {d['total']['tokens']['total']:,} tokens ({classes(d['total']['tokens'])}); chats: {', '.join(f'{n} {k}' for k, n in chats.items())}", a)
 
 
 def compare(a):
@@ -357,12 +345,12 @@ def compare(a):
         if m['main']['calls'] > 5: groups[m['coord']].append((f, m))
     out = []
     for k, name in ((True, 'with /coord'), (False, 'without')):
-        g = groups[k]; s = total(m['all'] for _, m in g); n, t = s['calls'], s['usd']; cuts = sum(m['compact'] for _, m in g)
-        out.append(dict(coord=k, basis='measured', sessions=len(g), claude_calls=n, tokens={x: s['tokens'][x] for x in CLASSES}, usd=round(t, 6), usd_complete=not s['unpriced'], unpriced_tokens=dict(s['unpriced']), compactions=cuts))
-        if not a.json: print(f'{name}: {len(g)} sessions, US$ {t:.2f}' + (' (INCOMPLETE)' if s['unpriced'] else '') + f', {n} calls' + (f', US$ {t / n:.4f} per call, US$ {t / len(g):.2f} per session, {cuts} compactions' if n else ''))
-    if a.json: print(json.dumps(dict(format=FORMAT, scope=dict(source='claude', days=a.days), prices_date=PRICED, groups=out, warnings=warnings(warn)), indent=1)); return
-    for f, m in sorted(groups[True], key=lambda x: -x[1]['all']['usd'])[:12]: print(f'  {f.parent.name[-28:]}/{f.stem[:8]}: {line(m)}')
-    print('Compare cost per closed unit of similar work (plan log), not cost per call: cheaper calls can still mean more calls.')
+        g = groups[k]; s = total(m['all'] for _, m in g); n = s['calls']; t = sum(s['tokens'].values())
+        out.append(dict(coord=k, basis='measured', sessions=len(g), calls=n, tokens={x: s['tokens'][x] for x in CLASSES}, compactions=s['compact']))
+        if not a.json: print(f'{name}: {len(g)} sessions' + (f", {n} calls, {t:,} tokens ({classes(s['tokens'])}), {short(round(t / n))} per call, {short(round(t / len(g)))} per session, {s['compact']} compactions" if n else ''))
+    if a.json: print(json.dumps(dict(format=FORMAT, scope=dict(source='claude', days=a.days), groups=out, warnings=warnings(warn)), indent=1)); return
+    for f, m in sorted(groups[True], key=lambda x: -sum(x[1]['all']['tokens'].values()))[:12]: print(f"  {f.parent.name[-28:]}/{f.stem[:8]}: {line(m['main'], m['agents'])}")
+    print('Compare tokens per closed unit of similar work (plan log), not tokens per call: this does not compare equivalent work, and smaller calls can still mean more calls.')
     for w in warnings(warn): print('warning:', w)
 
 
